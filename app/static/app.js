@@ -55,7 +55,7 @@ function countPill(n) {
 
 function jobPill(job) {
   if (!job) return "";
-  const label = job.status === "queued" ? "Queued" : "Updating";
+  const label = job.status === "queued" ? "Queued" : job.kind === "cleanup" ? "Cleaning" : "Updating";
   return `<button class="pill info running" data-log="${esc(job.id)}">${label}</button>`;
 }
 
@@ -202,6 +202,14 @@ function rebootPlan(t) {
   return `<span class="pill info" title="${p.retries} of ${p.max} retries used. Next attempt in ${esc(w.name)}.">🔁 retried ${p.retries}/${p.max} · next ${esc(when)}</span>`;
 }
 
+function diskPill(c) {
+  if (!c.disk_total || !c.disk_used) return "";
+  const pct = Math.round((c.disk_used / c.disk_total) * 100);
+  if (pct < 80) return "";
+  const gb = (b) => (b / 1073741824).toFixed(1);
+  return `<span class="pill ${pct >= 90 ? "bad" : "warn"}" title="Root disk: ${gb(c.disk_used)} of ${gb(c.disk_total)} GB used">💾 ${pct}% full</span>`;
+}
+
 function renderRow(host, c) {
   const key = `${host.name}/${c.vmid}`;
   const n = c.packages.length;
@@ -214,6 +222,7 @@ function renderRow(host, c) {
   else stateHtml = n ? `<button class="pill ${n >= 20 ? "bad" : "warn"}" data-pkgs="${esc(key)}" title="Show packages">${n} update${n === 1 ? "" : "s"} ▾</button>` : countPill(0);
   if (c.reboot) stateHtml += `<span class="pill bad">Reboot needed</span>`;
   stateHtml += rebootPlan(c);
+  stateHtml += diskPill(c);
   if (c.warning) stateHtml += `<span class="pill warn" title="${esc(c.warning)}">!</span>`;
   stateHtml += scheduleTag(c);
 
@@ -273,7 +282,7 @@ function renderJobs(jobs) {
   return jobs.slice(0, 12).map((j) => `
     <li data-log="${esc(j.id)}">
       <span class="when">${clock(j.created)}</span>
-      <span class="kind muted">${({ check: "Check", reboot: "Reboot" })[j.kind] || "Update"}</span>
+      <span class="kind muted">${({ check: "Check", reboot: "Reboot", cleanup: "Cleanup" })[j.kind] || "Update"}</span>
       <span class="what">${esc(j.kind === "check" ? j.host : j.name)} ${j.summary ? `<em>· ${esc(j.summary)}</em>` : ""}</span>
       <span class="pill ${cls[j.status] || ""}">${esc(j.status)}</span>
     </li>`).join("");
@@ -300,6 +309,7 @@ function render() {
   setHtml($("#hosts"), state.hosts.length ? state.hosts.map(renderHost).join("")
     : `<section class="panel empty-state"><strong>No Proxmox hosts yet</strong><p class="muted">Add your hosts and set up SSH access in <a href="#settings">Settings</a>.</p></section>`);
   setHtml($("#jobs"), renderJobs(state.jobs));
+  if (typeof renderCleanup === "function") renderCleanup();
 
   let total = 0, targets = 0;
   for (const h of state.hosts) {
@@ -327,7 +337,7 @@ async function refresh() {
   } catch (e) {
     $("#summary").textContent = `Could not load state: ${e.message}`;
   }
-  const busy = state && (state.jobs.some((j) => j.status === "running" || j.status === "queued"));
+  const busy = state && ((state.scanning || state.jobs.some((j) => j.status === "running" || j.status === "queued")));
   clearTimeout(pollTimer);
   if (!document.hidden) pollTimer = setTimeout(refresh, busy ? 2500 : 30000);
 }
@@ -337,7 +347,7 @@ function openLog(jobId, title) {
   if (logSource) logSource.close();
   logJobId = jobId;
   const job = state && state.jobs.find((j) => j.id === jobId);
-  $("#log-title").textContent = title || (job ? `${({ check: "Check", reboot: "Reboot" })[job.kind] || "Update"} · ${job.kind === "check" ? job.host : job.name}` : "Job");
+  $("#log-title").textContent = title || (job ? `${({ check: "Check", reboot: "Reboot", cleanup: "Cleanup" })[job.kind] || "Update"} · ${job.kind === "check" ? job.host : job.name}` : "Job");
   const status = $("#log-status");
   const setStatus = (s) => { status.textContent = s; status.className = "pill " + ({ success: "ok", failed: "bad", warning: "warn" }[s] || "info running"); };
   setStatus(job ? job.status : "running");

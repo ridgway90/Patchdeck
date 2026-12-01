@@ -207,6 +207,71 @@ def stack_update_script(name, files, prune=True):
     return script
 
 
+def cleanup_script(fam, o):
+    """Shell snippet that clears caches and logs after an update and reports the space freed.
+    fam: 'apt' | 'apk' | None (Docker steps only). Returns None when nothing is switched on."""
+    steps = []
+    if o.get("package_cache") and fam == "apt":
+        steps.append("apt-get clean")
+    if o.get("package_cache") and fam == "apk":
+        steps.append("apk cache clean || rm -rf /var/cache/apk/*")
+    if o.get("journal") and fam:
+        steps.append("command -v journalctl && journalctl --vacuum-size=%dM" % int(o.get("journal_mb", 100)))
+    docker = []
+    if o.get("docker_build_cache"):
+        docker.append("docker builder prune -f")
+    if o.get("docker_old_images"):
+        docker.append("docker image prune -a -f --filter until=%dh" % (int(o.get("docker_old_days", 7)) * 24))
+    if docker:
+        steps.append("command -v docker && docker info && { " + "; ".join(docker) + "; }")
+    if not steps:
+        return None
+    body = "\n".join(f"( {st} ) >/dev/null 2>&1 || true" for st in steps)
+    return (DOCKER_ENV + "used() { df -P / | awk 'NR==2{print $3}'; }\nb=$(used)\n" + body + "\n"
+            "a=$(used)\nf=$(( (${b:-0} - ${a:-0}) / 1024 )) 2>/dev/null || f=0\n"
+            'if [ "${f:-0}" -gt 0 ]; then echo "Cleanup freed $f MB"; else echo "Cleanup: nothing to free"; fi\ntrue')
+
+
+# Measures how much space a cleanup could free (read-only). Prints key=value lines.
+SCAN = (
+    'echo "disk=$(df -Pk / | awk \'NR==2{print $3" "$2}\')"\n'
+    'echo "pkg=$( { du -sk /var/cache/apt/archives /var/cache/apk 2>/dev/null; } | awk \'{s+=$1} END{print s+0}\')"\n'
+    'echo "journal=$( { du -sk /var/log/journal 2>/dev/null; } | awk \'{s+=$1} END{print s+0}\')"\n'
+    "if command -v docker >/dev/null 2>&1 && docker info >/dev/null 2>&1; then\n"
+    "  docker system df --format '{{.Type}}|{{.Reclaimable}}' 2>/dev/null | sed 's/^/docker=/'\n"
+    "fi\n"
+)
+SIZE = re.compile(r"([\d.]+)\s*([kKMGT]?)i?B", re.I)
+UNITS = {"": 1, "k": 1e3, "m": 1e6, "g": 1e9, "t": 1e12}
+
+
+def parse_size(text):
+    m = SIZE.match((text or "").strip())
+    return int(float(m.group(1)) * UNITS[m.group(2).lower()]) if m else 0
+
+
+def parse_scan(out):
+    """Turn the SCAN output into byte counts."""
+    res = {"disk_used": None, "disk_total": None, "pkg": 0, "journal": 0, "docker_images": None, "docker_build": None}
+    for line in out.splitlines():
+        key, _, val = line.strip().partition("=")
+        try:
+            if key == "disk":
+                used, total = val.split()
+                res["disk_used"], res["disk_total"] = int(used) * 1024, int(total) * 1024
+            elif key in ("pkg", "journal"):
+                res[key] = int(val) * 1024
+            elif key == "docker":
+                kind, _, rec = val.partition("|")
+                if kind == "Images":
+                    res["docker_images"] = parse_size(rec)
+                elif kind == "Build Cache":
+                    res["docker_build"] = parse_size(rec)
+        except ValueError:
+            continue
+    return res
+
+
 def family(ostype):
     if ostype == "mswindows":
         return "win"
@@ -367,7 +432,9 @@ class Host:
         return {"vmid": int(g["vmid"]), "type": kind, "name": g.get("name") or str(g["vmid"]),
                 "status": g.get("status"), "os": None, "packages": [], "reboot": False,
                 "error": None, "warning": None, "checked_at": time.time(),
-                "stacks": None, "docker_error": None, "unsupported": False, "app": None}
+                "stacks": None, "docker_error": None, "unsupported": False, "app": None,
+                "disk_used": g.get("disk") if kind == "lxc" and g.get("maxdisk") else None,
+                "disk_total": g.get("maxdisk") if kind == "lxc" and g.get("maxdisk") else None}
 
     @staticmethod
     def _fill(entry, fam, out):
@@ -664,6 +731,17 @@ class Host:
                     return True
         on_line(f"Still not back after {wait // 60} minutes; check it in Proxmox.")
         return False
+
+    async def scan(self, kind, vmid):
+        """How much a cleanup could free in a host or guest. Read-only."""
+        async with self._connect() as conn:
+            if kind == "lxc":
+                out = await self._run(conn, ct_cmd(vmid, SCAN), timeout=120)
+            elif kind == "vm":
+                _, out, _ = await self._guest_exec(conn, vmid, SCAN, 120)
+            else:
+                out = await self._run(conn, SCAN, timeout=120)
+        return parse_scan(out)
 
     async def backups_running(self):
         """True while a vzdump backup is running on this host (rebooting then breaks it and can leave

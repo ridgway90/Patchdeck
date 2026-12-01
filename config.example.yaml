@@ -61,6 +61,15 @@ snapshots:
   keep: 2                         # pre-update snapshots kept per container
   on_failure: abort               # abort | continue (e.g. storage without snapshot support)
 
+cleanup:                          # after each successful update (volumes are never touched)
+  enabled: true
+  package_cache: true             # apt-get clean / apk cache clean
+  journal: true                   # trim journald logs
+  journal_mb: 100
+  docker_build_cache: true        # docker builder prune
+  docker_old_images: false        # remove images unused for a while (docker image prune -a)
+  docker_old_days: 7
+
 windows_updates:
   drivers: false                  # include driver updates for Windows VMs
 

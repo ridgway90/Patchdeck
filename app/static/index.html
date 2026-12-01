@@ -18,6 +18,7 @@
     </div>
     <nav class="tabs" aria-label="Views">
       <a href="#" data-view="dash" class="tab active">Dashboard</a>
+      <a href="#cleanup" data-view="cleanup" class="tab">Cleanup</a>
       <a href="#settings" data-view="settings" class="tab">Settings</a>
     </nav>
     <div class="actions" id="dash-actions">
@@ -34,6 +35,8 @@
       <ul id="jobs" class="jobs"></ul>
     </section>
   </main>
+
+  <main id="view-cleanup" hidden></main>
 
   <main id="view-settings" hidden></main>
 
@@ -76,6 +79,7 @@
 
   <div id="toast" class="toast" hidden></div>
   <script src="/static/app.js"></script>
+  <script src="/static/cleanup.js"></script>
   <script src="/static/settings.js"></script>
 </body>
 </html>
