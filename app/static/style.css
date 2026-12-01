@@ -361,7 +361,7 @@ form.inline input { flex: 1 1 200px; max-width: 320px; }
 @media (max-width: 720px) { .stack-path { display: none; } }
 
 /* cleanup page */
-#view-cleanup { display: grid; gap: 16px; }
+#view-cleanup:not([hidden]) { display: grid; gap: 16px; }
 .cl-tools { padding: 14px 16px; display: grid; gap: 10px; }
 .cl-options { display: flex; flex-wrap: wrap; gap: 8px 22px; align-items: center; }
 .cl-inline { display: inline-flex; gap: 6px; align-items: center; font-size: 13px; color: var(--muted); }
