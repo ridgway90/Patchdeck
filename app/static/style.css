@@ -64,7 +64,7 @@ h1, h2 { margin: 0; }
   backdrop-filter: blur(8px);
   border-bottom: 1px solid var(--border);
 }
-.brand { display: flex; gap: 12px; align-items: center; }
+.brand { display: flex; gap: 12px; align-items: center; flex: 1 1 280px; min-width: 0; }  /* takes the spare width, so the tabs stay at the right */
 .logo {
   flex: none;
   width: 34px; height: 34px; border-radius: 9px; background: var(--accent);
@@ -72,7 +72,7 @@ h1, h2 { margin: 0; }
 }
 .brand h1 { font-size: 17px; letter-spacing: -.01em; }
 .brand p { margin: 0; font-size: 13px; }
-.actions { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+.actions { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; order: 1; }
 
 /* buttons */
 .btn {
@@ -204,7 +204,7 @@ button.pill { cursor: pointer; }
 }
 
 /* ---------- tabs ---------- */
-.tabs { display: flex; gap: 4px; background: var(--surface-2); border: 1px solid var(--border); border-radius: 9px; padding: 3px; }
+.tabs { order: 2; display: flex; gap: 4px; background: var(--surface-2); border: 1px solid var(--border); border-radius: 9px; padding: 3px; }
 .tab { padding: 5px 14px; border-radius: 6px; color: var(--muted); text-decoration: none; font-weight: 550; font-size: 13px; }
 .tab:hover { color: var(--text); }
 .tab.active { background: var(--surface); color: var(--text); box-shadow: var(--shadow); }
@@ -381,3 +381,4 @@ form.inline input { flex: 1 1 200px; max-width: 320px; }
 .cl-when { font-size: 12px; margin-right: auto; }
 .cl-row .state { justify-content: flex-end; }
 @media (max-width: 760px) { .cl-row { grid-template-columns: 1fr; padding-left: 16px; } .cl-row .state { justify-content: flex-start; } }
+.cl-all { display: inline-flex; gap: 6px; align-items: center; font-size: 12.5px; color: var(--muted); cursor: pointer; }
