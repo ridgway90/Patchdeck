@@ -207,6 +207,31 @@ def stack_update_script(name, files, prune=True):
     return script
 
 
+def cleanup_script(fam, o):
+    """Shell snippet that clears caches and logs after an update and reports the space freed.
+    fam: 'apt' | 'apk' | None (Docker steps only). Returns None when nothing is switched on."""
+    steps = []
+    if o.get("package_cache") and fam == "apt":
+        steps.append("apt-get clean")
+    if o.get("package_cache") and fam == "apk":
+        steps.append("apk cache clean || rm -rf /var/cache/apk/*")
+    if o.get("journal") and fam:
+        steps.append("command -v journalctl && journalctl --vacuum-size=%dM" % int(o.get("journal_mb", 100)))
+    docker = []
+    if o.get("docker_build_cache"):
+        docker.append("docker builder prune -f")
+    if o.get("docker_old_images"):
+        docker.append("docker image prune -a -f --filter until=%dh" % (int(o.get("docker_old_days", 7)) * 24))
+    if docker:
+        steps.append("command -v docker && docker info && { " + "; ".join(docker) + "; }")
+    if not steps:
+        return None
+    body = "\n".join(f"( {st} ) >/dev/null 2>&1 || true" for st in steps)
+    return (DOCKER_ENV + "used() { df -P / | awk 'NR==2{print $3}'; }\nb=$(used)\n" + body + "\n"
+            "a=$(used)\nf=$(( (${b:-0} - ${a:-0}) / 1024 )) 2>/dev/null || f=0\n"
+            'if [ "${f:-0}" -gt 0 ]; then echo "Cleanup freed $f MB"; else echo "Cleanup: nothing to free"; fi\ntrue')
+
+
 def family(ostype):
     if ostype == "mswindows":
         return "win"
@@ -367,7 +392,9 @@ class Host:
         return {"vmid": int(g["vmid"]), "type": kind, "name": g.get("name") or str(g["vmid"]),
                 "status": g.get("status"), "os": None, "packages": [], "reboot": False,
                 "error": None, "warning": None, "checked_at": time.time(),
-                "stacks": None, "docker_error": None, "unsupported": False, "app": None}
+                "stacks": None, "docker_error": None, "unsupported": False, "app": None,
+                "disk_used": g.get("disk") if kind == "lxc" and g.get("maxdisk") else None,
+                "disk_total": g.get("maxdisk") if kind == "lxc" and g.get("maxdisk") else None}
 
     @staticmethod
     def _fill(entry, fam, out):

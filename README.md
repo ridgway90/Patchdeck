@@ -185,6 +185,18 @@ When you tick "reboot if required" on an update, Patchdeck writes a pending-rebo
 - Pre-update snapshots are trimmed as soon as a new one is taken, so only the newest few remain (default **2**,
   change it under Settings → Snapshots), even when the update fails. Your PBS or vzdump backups are untouched.
 
+## Cleanup after updates
+
+After each successful update Patchdeck clears the things that quietly fill a small boot disk, and the job log says
+how much was freed ("Cleanup freed 640 MB"). Everything can be switched off under Settings → Cleanup after updates:
+
+- package cache (`apt-get clean`, `apk cache clean`) and journald logs (trimmed to 100 MB by default),
+- Docker build cache (`docker builder prune`) after a stack update or an update of a container that runs Docker,
+- optionally, Docker images not used by any container for more than 7 days (off by default).
+
+Docker volumes are never touched. A failed cleanup never fails the update. Containers whose root disk is 80% full
+or more get a 💾 pill in the list (90%+ turns red). The disk figure comes from Proxmox, so it is shown for LXCs.
+
 ## Security notes
 
 - The SSH key gives root on your Proxmox hosts. Keep `data/` private and only expose Patchdeck

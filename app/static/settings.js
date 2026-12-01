@@ -328,6 +328,28 @@ function discordSection() {
     </form>`;
 }
 
+function cleanupSection() {
+  const c = S.cleanup;
+  const box = (name, text) => `<label class="check"><input type="checkbox" name="${name}" ${c[name] ? "checked" : ""}> <span>${text}</span></label>`;
+  return `
+    <form data-form="cleanup">
+      ${box("enabled", "Clean up after each successful update")}
+      ${box("package_cache", "Clear the package cache (<code>apt-get clean</code> / <code>apk cache clean</code>)")}
+      <div class="fields">
+        ${box("journal", "Trim system logs (journald) to")}
+        <label class="field narrow"><span>MB</span><input name="journal_mb" type="number" min="10" max="10000" value="${c.journal_mb}"></label>
+      </div>
+      ${box("docker_build_cache", "Docker: clear the build cache")}
+      <div class="fields">
+        ${box("docker_old_images", "Docker: remove images not used by any container for more than")}
+        <label class="field narrow"><span>days</span><input name="docker_old_days" type="number" min="1" max="365" value="${c.docker_old_days}"></label>
+      </div>
+      <p class="hint">Volumes are never touched. Each update's log says how much space was freed. Old, unused images are removed
+        only if you tick the last box.</p>
+      <div class="form-actions"><button class="btn primary small">Save</button></div>
+    </form>`;
+}
+
 function snapshotSection() {
   const s = S.snapshots;
   return `
@@ -371,6 +393,7 @@ const SECTIONS = [
   ["apps", "App updates", appsSection],
   ["discord", "Discord notifications", discordSection],
   ["snapshots", "Snapshots", snapshotSection],
+  ["cleanup", "Cleanup after updates", cleanupSection],
   ["general", "General", generalSection],
 ];
 
@@ -603,6 +626,13 @@ $("#view-settings").addEventListener("submit", async (e) => {
     case "snapshots": {
       const r = await act(btn, "/api/settings", { snapshots: { enabled: f.elements.enabled.checked, keep: Number(v("keep")), on_failure: v("on_failure") } }, "Saving…");
       if (r) { toast("Snapshot settings saved"); applySettings(r, ["snapshots"]); }
+      break;
+    }
+    case "cleanup": {
+      const body = { journal_mb: Number(v("journal_mb")), docker_old_days: Number(v("docker_old_days")) };
+      for (const k of ["enabled", "package_cache", "journal", "docker_build_cache", "docker_old_images"]) body[k] = f.elements[k].checked;
+      const r = await act(btn, "/api/settings", { cleanup: body }, "Saving…");
+      if (r) { toast("Cleanup settings saved"); applySettings(r, ["cleanup"]); }
       break;
     }
     case "general": {

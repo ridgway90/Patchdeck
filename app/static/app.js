@@ -202,6 +202,14 @@ function rebootPlan(t) {
   return `<span class="pill info" title="${p.retries} of ${p.max} retries used. Next attempt in ${esc(w.name)}.">🔁 retried ${p.retries}/${p.max} · next ${esc(when)}</span>`;
 }
 
+function diskPill(c) {
+  if (!c.disk_total || !c.disk_used) return "";
+  const pct = Math.round((c.disk_used / c.disk_total) * 100);
+  if (pct < 80) return "";
+  const gb = (b) => (b / 1073741824).toFixed(1);
+  return `<span class="pill ${pct >= 90 ? "bad" : "warn"}" title="Root disk: ${gb(c.disk_used)} of ${gb(c.disk_total)} GB used">💾 ${pct}% full</span>`;
+}
+
 function renderRow(host, c) {
   const key = `${host.name}/${c.vmid}`;
   const n = c.packages.length;
@@ -214,6 +222,7 @@ function renderRow(host, c) {
   else stateHtml = n ? `<button class="pill ${n >= 20 ? "bad" : "warn"}" data-pkgs="${esc(key)}" title="Show packages">${n} update${n === 1 ? "" : "s"} ▾</button>` : countPill(0);
   if (c.reboot) stateHtml += `<span class="pill bad">Reboot needed</span>`;
   stateHtml += rebootPlan(c);
+  stateHtml += diskPill(c);
   if (c.warning) stateHtml += `<span class="pill warn" title="${esc(c.warning)}">!</span>`;
   stateHtml += scheduleTag(c);
 

@@ -22,7 +22,8 @@ from fastapi.staticfiles import StaticFiles
 from . import apps, registry, sshsetup
 from .apps import APP
 from .notify import discord
-from .proxmox import APK_UPGRADE, APT_UPGRADE, HEALTH_WAIT, HOST_KINDS, Host, family, stack_update_script
+from .proxmox import (APK_UPGRADE, APT_UPGRADE, HEALTH_WAIT, HOST_KINDS, Host, cleanup_script, family,
+                      stack_update_script)
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 log = logging.getLogger("patchdeck")
@@ -88,6 +89,13 @@ def normalise_maintenance(cfg):
     return {"windows": out}, schedules
 
 
+def clamp(value, low, high, default):
+    try:
+        return min(high, max(low, int(value)))
+    except (TypeError, ValueError):
+        return default
+
+
 def effective(raw):
     cfg = copy.deepcopy(raw)
     for key in ("auth", "ssh", "schedule", "discord", "snapshots"):
@@ -112,6 +120,12 @@ def effective(raw):
                      "health_check": bool(dk.get("health_check", True)), "logins": logins}
     ap = cfg.get("apps") if isinstance(cfg.get("apps"), dict) else {}
     env_token = os.environ.get("PATCHDECK_GITHUB_TOKEN") or ""
+    cl = cfg.get("cleanup") if isinstance(cfg.get("cleanup"), dict) else {}
+    cfg["cleanup"] = {"enabled": bool(cl.get("enabled", True)), "package_cache": bool(cl.get("package_cache", True)),
+                      "journal": bool(cl.get("journal", True)), "journal_mb": clamp(cl.get("journal_mb"), 10, 10000, 100),
+                      "docker_build_cache": bool(cl.get("docker_build_cache", True)),
+                      "docker_old_images": bool(cl.get("docker_old_images", False)),
+                      "docker_old_days": clamp(cl.get("docker_old_days"), 1, 365, 7)}
     cfg["apps"] = {"enabled": bool(ap.get("enabled", True)), "token": env_token or str(ap.get("github_token") or ""),
                    "token_from_env": bool(env_token), "show_manual": bool(ap.get("show_manual", True))}
     cfg["maintenance"], cfg["schedules"] = normalise_maintenance(cfg)
@@ -145,7 +159,7 @@ MAINT_CHANGED = asyncio.Event()
 
 def apply_config():
     """Rebuild everything derived from CFG."""
-    global SSH, KNOWN_HOSTS, KEY_FILE, HOSTS, SNAP, EXCLUDE, DISCORD, WINDOWS, SCHEDULES, DOCKER, APPS
+    global SSH, KNOWN_HOSTS, KEY_FILE, HOSTS, SNAP, EXCLUDE, DISCORD, WINDOWS, SCHEDULES, DOCKER, APPS, CLEANUP
     SSH = CFG["ssh"]
     kh = SSH.get("known_hosts", str(DATA_DIR / "known_hosts"))
     KNOWN_HOSTS = None if kh in ("none", "off", False) else kh
@@ -171,6 +185,7 @@ def apply_config():
     EXCLUDE = {int(v) for v in CFG["exclude"]}
     DISCORD = CFG["discord"]
     DOCKER = CFG["docker"]
+    CLEANUP = CFG["cleanup"]
     APPS = CFG["apps"]
     WINDOWS = CFG["maintenance"]["windows"]
     SCHEDULES = CFG["schedules"]
@@ -572,6 +587,20 @@ async def prune_snapshots(job, h, kind):
         job.log(f"Removed old snapshots: {', '.join(removed)}")
 
 
+async def run_cleanup(job, h, kind, fam):
+    """Clear caches and logs in the target after a successful update. Never fails the update."""
+    if not CLEANUP["enabled"] or fam == "win":
+        return
+    script = cleanup_script(fam, CLEANUP)
+    if not script:
+        return
+    job.log("Cleaning up…")
+    try:
+        await h.run_in(kind, job.vmid, script, job.log)
+    except Exception as e:
+        job.log(f"Cleanup failed (the update itself is fine): {e}")
+
+
 async def refresh_docker(host, vmid):
     h = HOSTS[host]
     d = await h.check_docker(target_kind(host, vmid), vmid)
@@ -605,6 +634,8 @@ async def run_app_update(job):
                 await take_snapshot(job, h, "lxc")
             job.log(f"$ update   (community-scripts: {app.get('name') or 'app'})")
             rc = await h.run_in("lxc", job.vmid, apps.UPDATE_CMD, apps.clean_output(job.log))
+            if rc == 0:
+                await run_cleanup(job, h, "lxc", family((find_ct(job.host, job.vmid) or {}).get("os") or ""))
             job.log("Re-checking…")
             try:
                 await refresh_app(job.host, job.vmid)
@@ -653,6 +684,8 @@ async def run_stack_update(job):
                         job.log("The stack looks healthy.")
                 except Exception as e:
                     job.log(f"Couldn't check the stack's health: {e}")
+            if rc == 0:
+                await run_cleanup(job, h, kind, None)
             job.log("Re-checking images…")
             try:
                 await refresh_docker(job.host, job.vmid)
@@ -688,7 +721,7 @@ async def run_update(job):
                 before = len(STATE["hosts"].get(job.host, {}).get("host", {}).get("packages", []))
                 job.log(f"$ apt-get dist-upgrade on {job.host}")
                 rc = await h.stream(h.upgrade_cmd(), job.log)
-                kind = "host"
+                kind, fam = "host", "apt"
             else:
                 ct = find_ct(job.host, job.vmid)
                 if not ct:
@@ -709,6 +742,8 @@ async def run_update(job):
                     rc = await h.run_vm(job.vmid, APT_UPGRADE if fam == "apt" else APK_UPGRADE, job.log)
                 else:
                     rc = await h.stream(h.upgrade_cmd(job.vmid, fam), job.log)
+            if rc == 0:
+                await run_cleanup(job, h, kind, fam)
             job.log("Re-checking…")
             notes = []
             if rc != 0 and job.reboot:
@@ -1574,6 +1609,7 @@ def settings_payload():
                     "on_check": DISCORD.get("on_check", "always"),
                     "on_update": bool(DISCORD.get("on_update", True))},
         "snapshots": SNAP,
+        "cleanup": CLEANUP,
         "windows_updates": CFG["windows_updates"],
         "apps": {"enabled": APPS["enabled"], "token_set": bool(APPS["token"]), "from_env": APPS["token_from_env"],
                  "show_manual": APPS["show_manual"]},
@@ -1694,6 +1730,15 @@ def apply_settings(b):
         elif str(a.get("github_token") or "").strip():  # a blank field keeps the saved token
             new["github_token"] = str(a["github_token"]).strip()
         RAW["apps"] = new
+    if "cleanup" in b:
+        c = b["cleanup"]
+        for k, lo, hi in (("journal_mb", 10, 10000), ("docker_old_days", 1, 365)):
+            if k in c and not lo <= int(c[k] or 0) <= hi:
+                bad(f"{k.replace('_', ' ').capitalize()} must be between {lo} and {hi}")
+        merged = dict(RAW.get("cleanup") or {}) if isinstance(RAW.get("cleanup"), dict) else {}
+        merged.update({k: (int(c[k]) if k in ("journal_mb", "docker_old_days") else bool(c[k]))
+                       for k in CLEANUP if k in c})
+        RAW["cleanup"] = merged
     if "windows_updates" in b:
         RAW["windows_updates"] = {"drivers": bool(b["windows_updates"].get("drivers"))}
     if "docker" in b:
