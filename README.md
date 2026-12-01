@@ -65,7 +65,7 @@ Open `http://<ip>:8080`, sign in, and go to **Settings**:
    Confirm they match and click **It matches, trust it**.
 4. **Install key**: enter the host's root password once (it's used to add the key and is not stored),
    or copy the command shown and paste it into the host's shell yourself.
-5. **Test connection**, then go back to the Dashboard and click **Check now**.
+5. **Test connection**, then go back to the Updates page and click **Check now**.
 
 Also in Settings: maintenance windows and per-guest maintenance schedules, check schedule (days and times), Discord webhook and test message, snapshot
 defaults, the dashboard address used in Discord links, and container IDs to hide.
