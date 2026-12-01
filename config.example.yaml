@@ -58,7 +58,7 @@ discord:
 
 snapshots:
   enabled: true                   # default for the "Snapshot first" toggle
-  keep: 3                         # pre-update snapshots kept per container
+  keep: 2                         # pre-update snapshots kept per container
   on_failure: abort               # abort | continue (e.g. storage without snapshot support)
 
 windows_updates:

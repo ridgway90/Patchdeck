@@ -177,6 +177,14 @@ When you tick "reboot if required" on an update, Patchdeck writes a pending-rebo
 - Retries only happen in a maintenance window. With no window configured nothing is retried automatically.
 - A target is not retried within 15 minutes of an attempt, so a reboot that is still in progress isn't repeated.
 
+## Backups and snapshots
+
+- Before any reboot (after an update, or a pending-reboot retry) Patchdeck checks the host for a running `vzdump`
+  backup and waits for it to finish, up to 2 hours (`PATCHDECK_BACKUP_WAIT`, in seconds). If one is still running the
+  reboot is postponed, not counted as a try, and stays flagged for the next maintenance window.
+- Pre-update snapshots are trimmed as soon as a new one is taken, so only the newest few remain (default **2**,
+  change it under Settings → Snapshots), even when the update fails. Your PBS or vzdump backups are untouched.
+
 ## Security notes
 
 - The SSH key gives root on your Proxmox hosts. Keep `data/` private and only expose Patchdeck
