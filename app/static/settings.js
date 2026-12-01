@@ -649,13 +649,15 @@ $("#view-settings").addEventListener("submit", async (e) => {
 /* ---------- view switching ---------- */
 
 function showView() {
-  const settings = location.hash === "#settings";
-  $("#view-dash").hidden = settings;
-  $("#view-settings").hidden = !settings;
-  $("#dash-actions").hidden = settings;
-  $("#log").hidden = settings || $("#log").hidden;
-  document.querySelectorAll(".tab").forEach((t) => t.classList.toggle("active", (t.dataset.view === "settings") === settings));
-  if (settings) loadSettings();
+  const view = location.hash === "#settings" ? "settings" : location.hash === "#cleanup" ? "cleanup" : "dash";
+  $("#view-dash").hidden = view !== "dash";
+  $("#view-cleanup").hidden = view !== "cleanup";
+  $("#view-settings").hidden = view !== "settings";
+  $("#dash-actions").hidden = view !== "dash";
+  $("#log").hidden = view === "settings" || $("#log").hidden;
+  document.querySelectorAll(".tab").forEach((t) => t.classList.toggle("active", t.dataset.view === view));
+  if (view === "settings") loadSettings();
+  if (view === "cleanup") renderCleanup();
 }
 window.addEventListener("hashchange", showView);
 showView();

@@ -257,6 +257,7 @@ STATE.setdefault("hosts", {})
 STATE.setdefault("notified", [])
 STATE.setdefault("scheduled", [])  # updates waiting for the maintenance window
 STATE.setdefault("reboots", [])    # reboots Patchdeck was asked to do and hasn't confirmed done yet
+STATE.setdefault("cleanup", {})    # last disk-usage scan per target, for the Cleanup page
 STATE["next_check"] = None
 
 
@@ -345,6 +346,11 @@ def spawn(coro):
 def active_job(host, vmid, stack=None):
     return next((j for j in JOBS.values() if j.host == host and j.vmid == vmid and j.stack == stack
                  and j.kind == "update" and j.status in ("queued", "running")), None)
+
+
+def active_cleanup(host, vmid):
+    return next((j for j in JOBS.values() if j.host == host and j.vmid == vmid and j.kind == "cleanup"
+                 and j.status in ("queued", "running")), None)
 
 
 def find_ct(host, vmid):
@@ -599,6 +605,73 @@ async def run_cleanup(job, h, kind, fam):
         await h.run_in(kind, job.vmid, script, job.log)
     except Exception as e:
         job.log(f"Cleanup failed (the update itself is fine): {e}")
+
+
+SCANNING = set()
+SCAN_SEM = asyncio.Semaphore(4)
+
+
+def cleanup_targets(host):
+    """(vmid, kind) of the host itself and every running Linux guest that the Cleanup page covers."""
+    out = [(None, "host")]
+    for c in (STATE["hosts"].get(host) or {}).get("containers", []):
+        if c["vmid"] in EXCLUDE or c.get("status") != "running" or c.get("os") == "mswindows" or c.get("unsupported"):
+            continue
+        out.append((c["vmid"], c.get("type", "lxc")))
+    return out
+
+
+def start_scan(host, vmid):
+    key = target_key(host, vmid)
+    if key in SCANNING or host not in HOSTS:
+        return False
+    SCANNING.add(key)  # marked now, so the very next state fetch already shows it
+    spawn(run_scan(host, vmid, key))
+    return True
+
+
+async def run_scan(host, vmid, key):
+    try:
+        async with SCAN_SEM:
+            res = await HOSTS[host].scan(target_kind(host, vmid), vmid)
+        res.update(scanned_at=time.time(), error=None)
+    except Exception as e:
+        res = {"scanned_at": time.time(), "error": str(e)[:200] or e.__class__.__name__}
+    finally:
+        SCANNING.discard(key)
+    STATE["cleanup"][key] = res
+    save_state()
+
+
+async def run_cleanup_job(job, opts):
+    """Manual cleanup of one target from the Cleanup page."""
+    h = HOSTS[job.host]
+    async with HOST_LOCKS[job.host]:
+        job.start()
+        try:
+            kind = target_kind(job.host, job.vmid)
+            fam = "apt" if job.vmid is None else family((find_ct(job.host, job.vmid) or {}).get("os") or "")
+            if fam == "win":
+                raise RuntimeError("Windows isn't covered by cleanup")
+            script = cleanup_script(fam, opts)
+            if not script:
+                raise RuntimeError("Nothing is switched on to clean up")
+            job.log(f"Cleaning up {job.name}…")
+            freed = []
+
+            def on_line(line):
+                job.log(line)
+                if line.startswith("Cleanup freed"):
+                    freed.append(line.replace("Cleanup freed", "").strip())
+
+            rc = await h.run_in(kind, job.vmid, script, on_line)
+            if rc != 0:
+                return job.finish("failed", f"exit code {rc}")
+            job.finish("success", f"freed {freed[0]}" if freed else "nothing to free")
+        except Exception as e:
+            job.log(f"ERROR: {e}")
+            job.finish("failed", str(e))
+    start_scan(job.host, job.vmid)  # so the page shows the new figures
 
 
 async def refresh_docker(host, vmid):
@@ -1385,6 +1458,7 @@ def build_state():
             c["stacks"] = deco_stacks(name, c["vmid"], c.get("stacks"))
             c["app"] = deco_app(name, c["vmid"], c.get("app"))
             c["reboot_plan"] = reboot_plan(name, c["vmid"])
+            c["cleanup"] = cleanup_public(name, c["vmid"], c)
             containers.append(c)
         hj = active_job(name, None)
         hosts.append({
@@ -1392,6 +1466,7 @@ def build_state():
             "scheduled": sched_public(name, None),
             "schedule": SCHEDULES.get(target_key(name, None)),
             "reboot_plan": reboot_plan(name, None),
+            "cleanup": cleanup_public(name, None, None),
             "host": ({**s["host"], "stacks": deco_stacks(name, None, s["host"].get("stacks"))}
                      if s.get("host") else None),
             "containers": containers,
@@ -1405,7 +1480,19 @@ def build_state():
     return {"hosts": hosts, "jobs": [j.public() for j in jobs], "next_check": STATE.get("next_check"),
             "snapshot_default": SNAP["enabled"], "snapshot_keep": SNAP["keep"],
             "windows": [window_info(w["name"]) for w in WINDOWS],
-            "scheduled_count": len(STATE["scheduled"])}
+            "scheduled_count": len(STATE["scheduled"]),
+            "cleanup_defaults": CLEANUP, "scanning": bool(SCANNING)}
+
+
+def cleanup_public(host, vmid, ct):
+    """What the Cleanup page shows for one target."""
+    if vmid is not None and (ct is None or ct.get("status") != "running" or ct.get("os") == "mswindows"
+                             or ct.get("unsupported")):
+        return {"supported": False}
+    key = target_key(host, vmid)
+    j = active_cleanup(host, vmid)
+    return {"supported": True, "scan": STATE["cleanup"].get(key), "scanning": key in SCANNING,
+            "job": j.public() if j else None}
 
 
 def deco_stacks(host, vmid, stacks):
@@ -1513,6 +1600,55 @@ async def api_update_all(request: Request):
         elif not is_scheduled(host, vmid, stack) or body.get("override"):
             jobs.append(queue_update(host, vmid, snap, batch=batch, reboot=reboot, stack=stack).public())
     return {"jobs": jobs, "scheduled": scheduled}
+
+
+def cleanup_options(body):
+    """The settings' cleanup options, overridden by whatever the page sent."""
+    o = dict(CLEANUP)
+    sent = body if isinstance(body, dict) else {}
+    for k in ("package_cache", "journal", "docker_build_cache", "docker_old_images"):
+        if k in sent:
+            o[k] = bool(sent[k])
+    o["journal_mb"] = clamp(sent.get("journal_mb"), 10, 10000, o["journal_mb"])
+    o["docker_old_days"] = clamp(sent.get("docker_old_days"), 1, 365, o["docker_old_days"])
+    return o
+
+
+@app.post("/api/cleanup/scan")
+async def api_cleanup_scan(request: Request):
+    """Measure what a cleanup could free, for one host (and its guests) or all of them."""
+    body = await _body(request)
+    names = [body["host"]] if body.get("host") else list(HOSTS)
+    n = 0
+    for name in names:
+        if name not in HOSTS:
+            raise HTTPException(404, "Unknown host")
+        for vmid, _ in cleanup_targets(name):
+            n += start_scan(name, vmid)
+    return {"scanning": n}
+
+
+@app.post("/api/cleanup/run")
+async def api_cleanup_run(request: Request):
+    body = await _body(request)
+    opts = cleanup_options(body.get("options"))
+    jobs = []
+    for t in body.get("targets") or []:
+        host, vmid = t.get("host"), t.get("vmid")
+        vmid = int(vmid) if vmid is not None else None
+        if host not in HOSTS:
+            raise HTTPException(404, "Unknown host")
+        if (vmid, target_kind(host, vmid)) not in [(v, k) for v, k in cleanup_targets(host)]:
+            continue
+        if active_cleanup(host, vmid) or active_job(host, vmid):
+            continue  # busy with an update or another cleanup
+        job = Job("cleanup", host, vmid, target_name(host, vmid))
+        JOBS[job.id] = job
+        spawn(run_cleanup_job(job, opts))
+        jobs.append(job.public())
+    if not jobs:
+        raise HTTPException(409, "Nothing to clean up (the targets are busy or not running)")
+    return {"jobs": jobs}
 
 
 @app.get("/api/jobs/{job_id}")

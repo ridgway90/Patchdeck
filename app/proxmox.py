@@ -232,6 +232,46 @@ def cleanup_script(fam, o):
             'if [ "${f:-0}" -gt 0 ]; then echo "Cleanup freed $f MB"; else echo "Cleanup: nothing to free"; fi\ntrue')
 
 
+# Measures how much space a cleanup could free (read-only). Prints key=value lines.
+SCAN = (
+    'echo "disk=$(df -Pk / | awk \'NR==2{print $3" "$2}\')"\n'
+    'echo "pkg=$( { du -sk /var/cache/apt/archives /var/cache/apk 2>/dev/null; } | awk \'{s+=$1} END{print s+0}\')"\n'
+    'echo "journal=$( { du -sk /var/log/journal 2>/dev/null; } | awk \'{s+=$1} END{print s+0}\')"\n'
+    "if command -v docker >/dev/null 2>&1 && docker info >/dev/null 2>&1; then\n"
+    "  docker system df --format '{{.Type}}|{{.Reclaimable}}' 2>/dev/null | sed 's/^/docker=/'\n"
+    "fi\n"
+)
+SIZE = re.compile(r"([\d.]+)\s*([kKMGT]?)i?B", re.I)
+UNITS = {"": 1, "k": 1e3, "m": 1e6, "g": 1e9, "t": 1e12}
+
+
+def parse_size(text):
+    m = SIZE.match((text or "").strip())
+    return int(float(m.group(1)) * UNITS[m.group(2).lower()]) if m else 0
+
+
+def parse_scan(out):
+    """Turn the SCAN output into byte counts."""
+    res = {"disk_used": None, "disk_total": None, "pkg": 0, "journal": 0, "docker_images": None, "docker_build": None}
+    for line in out.splitlines():
+        key, _, val = line.strip().partition("=")
+        try:
+            if key == "disk":
+                used, total = val.split()
+                res["disk_used"], res["disk_total"] = int(used) * 1024, int(total) * 1024
+            elif key in ("pkg", "journal"):
+                res[key] = int(val) * 1024
+            elif key == "docker":
+                kind, _, rec = val.partition("|")
+                if kind == "Images":
+                    res["docker_images"] = parse_size(rec)
+                elif kind == "Build Cache":
+                    res["docker_build"] = parse_size(rec)
+        except ValueError:
+            continue
+    return res
+
+
 def family(ostype):
     if ostype == "mswindows":
         return "win"
@@ -691,6 +731,17 @@ class Host:
                     return True
         on_line(f"Still not back after {wait // 60} minutes; check it in Proxmox.")
         return False
+
+    async def scan(self, kind, vmid):
+        """How much a cleanup could free in a host or guest. Read-only."""
+        async with self._connect() as conn:
+            if kind == "lxc":
+                out = await self._run(conn, ct_cmd(vmid, SCAN), timeout=120)
+            elif kind == "vm":
+                _, out, _ = await self._guest_exec(conn, vmid, SCAN, 120)
+            else:
+                out = await self._run(conn, SCAN, timeout=120)
+        return parse_scan(out)
 
     async def backups_running(self):
         """True while a vzdump backup is running on this host (rebooting then breaks it and can leave

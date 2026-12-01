@@ -55,7 +55,7 @@ function countPill(n) {
 
 function jobPill(job) {
   if (!job) return "";
-  const label = job.status === "queued" ? "Queued" : "Updating";
+  const label = job.status === "queued" ? "Queued" : job.kind === "cleanup" ? "Cleaning" : "Updating";
   return `<button class="pill info running" data-log="${esc(job.id)}">${label}</button>`;
 }
 
@@ -282,7 +282,7 @@ function renderJobs(jobs) {
   return jobs.slice(0, 12).map((j) => `
     <li data-log="${esc(j.id)}">
       <span class="when">${clock(j.created)}</span>
-      <span class="kind muted">${({ check: "Check", reboot: "Reboot" })[j.kind] || "Update"}</span>
+      <span class="kind muted">${({ check: "Check", reboot: "Reboot", cleanup: "Cleanup" })[j.kind] || "Update"}</span>
       <span class="what">${esc(j.kind === "check" ? j.host : j.name)} ${j.summary ? `<em>· ${esc(j.summary)}</em>` : ""}</span>
       <span class="pill ${cls[j.status] || ""}">${esc(j.status)}</span>
     </li>`).join("");
@@ -309,6 +309,7 @@ function render() {
   setHtml($("#hosts"), state.hosts.length ? state.hosts.map(renderHost).join("")
     : `<section class="panel empty-state"><strong>No Proxmox hosts yet</strong><p class="muted">Add your hosts and set up SSH access in <a href="#settings">Settings</a>.</p></section>`);
   setHtml($("#jobs"), renderJobs(state.jobs));
+  if (typeof renderCleanup === "function") renderCleanup();
 
   let total = 0, targets = 0;
   for (const h of state.hosts) {
@@ -336,7 +337,7 @@ async function refresh() {
   } catch (e) {
     $("#summary").textContent = `Could not load state: ${e.message}`;
   }
-  const busy = state && (state.jobs.some((j) => j.status === "running" || j.status === "queued"));
+  const busy = state && ((state.scanning || state.jobs.some((j) => j.status === "running" || j.status === "queued")));
   clearTimeout(pollTimer);
   if (!document.hidden) pollTimer = setTimeout(refresh, busy ? 2500 : 30000);
 }
@@ -346,7 +347,7 @@ function openLog(jobId, title) {
   if (logSource) logSource.close();
   logJobId = jobId;
   const job = state && state.jobs.find((j) => j.id === jobId);
-  $("#log-title").textContent = title || (job ? `${({ check: "Check", reboot: "Reboot" })[job.kind] || "Update"} · ${job.kind === "check" ? job.host : job.name}` : "Job");
+  $("#log-title").textContent = title || (job ? `${({ check: "Check", reboot: "Reboot", cleanup: "Cleanup" })[job.kind] || "Update"} · ${job.kind === "check" ? job.host : job.name}` : "Job");
   const status = $("#log-status");
   const setStatus = (s) => { status.textContent = s; status.className = "pill " + ({ success: "ok", failed: "bad", warning: "warn" }[s] || "info running"); };
   setStatus(job ? job.status : "running");

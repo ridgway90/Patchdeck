@@ -194,6 +194,10 @@ how much was freed ("Cleanup freed 640 MB"). Everything can be switched off unde
 - Docker build cache (`docker builder prune`) after a stack update or an update of a container that runs Docker,
 - optionally, Docker images not used by any container for more than 7 days (off by default).
 
+The **Cleanup** page does the same on demand: "Scan disk usage" measures what could be freed on each host and guest
+(root disk bar, package cache, logs, Docker build cache, unused images), and "Clean" or "Clean selected" runs it with
+the options at the top of the page. Cleanup jobs show in Recent activity with the space they freed.
+
 Docker volumes are never touched. A failed cleanup never fails the update. Containers whose root disk is 80% full
 or more get a 💾 pill in the list (90%+ turns red). The disk figure comes from Proxmox, so it is shown for LXCs.
 
