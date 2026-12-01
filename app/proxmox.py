@@ -665,6 +665,13 @@ class Host:
         on_line(f"Still not back after {wait // 60} minutes; check it in Proxmox.")
         return False
 
+    async def backups_running(self):
+        """True while a vzdump backup is running on this host (rebooting then breaks it and can leave
+        the guest locked with a half-deleted 'vzdump' snapshot)."""
+        async with self._connect() as conn:
+            r = await conn.run("pgrep -x vzdump", check=False, timeout=30)
+            return bool((r.stdout or "").strip())
+
     async def reboot_self(self):
         async with self._connect() as conn:
             await self._run(conn, "shutdown -r +1 'Patchdeck: rebooting after updates'", timeout=30)

@@ -166,7 +166,7 @@ def apply_config():
         HOST_LOCKS.setdefault(name, asyncio.Lock())
         h.win_drivers = CFG["windows_updates"]["drivers"]
     SNAP = {"enabled": bool(CFG["snapshots"].get("enabled", True)),
-            "keep": int(CFG["snapshots"].get("keep", 3)),
+            "keep": int(CFG["snapshots"].get("keep", 2)),
             "on_failure": CFG["snapshots"].get("on_failure", "abort")}
     EXCLUDE = {int(v) for v in CFG["exclude"]}
     DISCORD = CFG["discord"]
@@ -525,11 +525,39 @@ async def notify_check():
 
 # ---------------------------------------------------------------- updates
 
+BACKUP_WAIT = int(os.environ.get("PATCHDECK_BACKUP_WAIT", "7200"))  # seconds to wait for a backup before a reboot
+
+
+async def backups_clear(job, h):
+    """Before rebooting: wait (up to BACKUP_WAIT) for any backup on the host to finish.
+    False if one is still running, so the reboot is postponed and stays flagged for the next window."""
+    deadline = time.time() + BACKUP_WAIT
+    told = False
+    while True:
+        try:
+            if not await h.backups_running():
+                return True
+        except Exception as e:
+            job.log(f"Couldn't check for running backups ({e}); carrying on")
+            return True
+        if not told:
+            job.log(f"A backup is running on {job.host}; waiting for it to finish before rebooting…")
+            told = True
+        if time.time() >= deadline:
+            job.log(f"Still running after {BACKUP_WAIT // 60} minutes; the reboot is postponed")
+            return False
+        await asyncio.sleep(30)
+
+
 async def take_snapshot(job, h, kind):
     job.log("Taking snapshot…")
     try:
         snap = await h.snapshot(job.vmid, kind)
         job.log(f"Snapshot created: {snap}")
+        try:  # keep only the newest few, whether or not the update goes well (the new one is kept)
+            await prune_snapshots(job, h, kind)
+        except Exception as e:
+            job.log(f"Couldn't remove old snapshots: {e}")
     except Exception as e:
         job.log(f"Snapshot failed: {e}")
         if SNAP["on_failure"] == "abort":
@@ -577,8 +605,6 @@ async def run_app_update(job):
                 await take_snapshot(job, h, "lxc")
             job.log(f"$ update   (community-scripts: {app.get('name') or 'app'})")
             rc = await h.run_in("lxc", job.vmid, apps.UPDATE_CMD, apps.clean_output(job.log))
-            if rc == 0 and job.snapshot:
-                await prune_snapshots(job, h, "lxc")
             job.log("Re-checking…")
             try:
                 await refresh_app(job.host, job.vmid)
@@ -616,8 +642,6 @@ async def run_stack_update(job):
                 await take_snapshot(job, h, kind)
             job.log(f"$ docker compose pull && docker compose up -d   ({st['name']})")
             rc = await h.run_in(kind, job.vmid, stack_update_script(st["name"], st["files"], DOCKER["prune"]), job.log)
-            if rc == 0 and job.snapshot and kind != "host":
-                await prune_snapshots(job, h, kind)
             problems = []
             if rc == 0 and DOCKER["health_check"]:
                 job.log(f"Watching the stack for {HEALTH_WAIT} s to check it started properly…")
@@ -685,8 +709,6 @@ async def run_update(job):
                     rc = await h.run_vm(job.vmid, APT_UPGRADE if fam == "apt" else APK_UPGRADE, job.log)
                 else:
                     rc = await h.stream(h.upgrade_cmd(job.vmid, fam), job.log)
-                if rc == 0 and job.snapshot:
-                    await prune_snapshots(job, h, kind)
             job.log("Re-checking…")
             notes = []
             if rc != 0 and job.reboot:
@@ -699,6 +721,9 @@ async def run_update(job):
                 notes.append("re-check failed, run a check")
             if rc == 0 and after and after.get("reboot") and job.reboot:
                 try:
+                    if not await backups_clear(job, h):
+                        notes.append("reboot postponed, a backup is running")
+                        raise RuntimeError("__postponed__")
                     mark_reboot_try(job.host, job.vmid)
                     if kind == "host":
                         job.log("Reboot required: rebooting the host in 1 minute")
@@ -719,8 +744,9 @@ async def run_update(job):
                         else:
                             notes.append("rebooting, not back yet")
                 except Exception as e:
-                    job.log(f"Reboot failed: {e}")
-                    notes.append("reboot failed")
+                    if str(e) != "__postponed__":
+                        job.log(f"Reboot failed: {e}")
+                        notes.append("reboot failed")
             elif after and after.get("reboot"):
                 notes.append("reboot required")
             if rc != 0:
@@ -940,6 +966,8 @@ async def run_reboot(job):
                 job.log(f"Still pending after {MAX_REBOOT_RETRIES} reboot attempts.")
                 return job.finish("failed", f"still needs a reboot after {MAX_REBOOT_RETRIES} attempts; "
                                             "Patchdeck has stopped trying, reboot it by hand")
+            if not await backups_clear(job, h):
+                return job.finish("warning", "postponed: a backup is running (not counted as a try)")
             e["retries"] = n = e.get("retries", 0) + 1
             e["last_try"] = time.time()
             save_state()
