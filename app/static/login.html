@@ -1,0 +1,54 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Sign in · Patchdeck</title>
+  <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><rect width='32' height='32' rx='8' fill='%23e5702a'/><path d='M9 17l5 5 9-11' stroke='white' stroke-width='3.5' fill='none' stroke-linecap='round' stroke-linejoin='round'/></svg>">
+  <link rel="stylesheet" href="/static/style.css">
+  <style>
+    body { min-height: 100vh; display: grid; place-items: center; padding: 16px; }
+    .login { width: min(380px, 100%); padding: 26px 24px 22px; display: grid; gap: 16px; }
+    .login .brand { justify-content: center; }
+    .login form { display: grid; gap: 14px; }
+    .login input { width: 100%; }
+    .login .btn { width: 100%; justify-content: center; padding: 9px 14px; }
+    #msg { min-height: 1.2em; margin: 0; font-size: 13px; color: var(--bad); text-align: center; }
+  </style>
+</head>
+<body>
+  <main class="panel login">
+    <div class="brand"><span class="logo" aria-hidden="true"></span><h1>Patchdeck</h1></div>
+    <form id="f">
+      <label class="field"><span>Username</span><input name="username" autocomplete="username" required autofocus></label>
+      <label class="field"><span>Password</span><input name="password" type="password" autocomplete="current-password" required></label>
+      <button class="btn primary">Sign in</button>
+      <p id="msg" role="alert"></p>
+    </form>
+  </main>
+  <script>
+    const f = document.getElementById("f"), msg = document.getElementById("msg");
+    f.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      msg.textContent = "";
+      const btn = f.querySelector("button");
+      btn.disabled = true;
+      try {
+        const r = await fetch("/api/login", {
+          method: "POST",
+          headers: { "Content-Type": "application/json", "X-Patchdeck": "1" },
+          body: JSON.stringify({ username: f.username.value, password: f.password.value }),
+        });
+        if (r.ok) return location.replace("/");
+        let why = r.statusText;
+        try { why = (await r.json()).detail || why; } catch { /* not json */ }
+        msg.textContent = why;
+        f.password.select();
+      } catch {
+        msg.textContent = "Couldn't reach Patchdeck";
+      }
+      btn.disabled = false;
+    });
+  </script>
+</body>
+</html>

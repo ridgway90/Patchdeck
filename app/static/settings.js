@@ -380,7 +380,10 @@ function generalSection() {
         <input name="exclude" value="${esc(S.exclude.join(", "))}" placeholder="e.g. 104, 120">
       </label>
       <div class="form-actions"><button class="btn primary small">Save</button></div>
-    </form>`;
+    </form>
+    ${S.auth_enabled ? `<div class="form-actions" style="margin-top:14px">
+      <button type="button" class="btn small" data-act="logout">Sign out</button>
+      <span class="muted">You stay signed in on this browser for ${S.session_days} days.</span></div>` : ""}`;
 }
 
 const SECTIONS = [
@@ -557,6 +560,10 @@ $("#view-settings").addEventListener("click", async (e) => {
       if (r) { toast("Schedule saved"); applySettings(r, ["schedule"]); refresh(); }
       break;
     }
+    case "logout":
+      try { await api("/api/logout", {}); } catch { /* already signed out */ }
+      location.href = "/login";
+      break;
     case "discord-test":
       if (await act(b, "/api/settings/discord-test", {}, "Sending…")) toast("Test message sent, check Discord");
       break;
