@@ -207,7 +207,11 @@ or more get a 💾 pill in the list (90%+ turns red). The disk figure comes from
   on your LAN or Tailscale, not the internet.
 - The root password typed into **Install key** is sent to Patchdeck and then to the host over SSH;
   it is never written to disk.
-- Login uses HTTP Basic auth, so use HTTPS (e.g. `tailscale serve`) if you reach it from outside your LAN.
+- Signing in uses a login page and a cookie that keeps the browser signed in for 30 days (`auth.session_days`),
+  renewed whenever you use Patchdeck. The cookie is signed with a random secret in `data/session.key` mixed with
+  your password, so changing the password signs everyone out. Five wrong passwords in a row lock that address out
+  for five minutes. Use HTTPS (e.g. `tailscale serve`) if you reach it from outside your LAN; the cookie is then
+  marked secure. Scripts can still send HTTP Basic credentials with their requests.
 
 ## How updates run
 

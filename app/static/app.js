@@ -22,6 +22,7 @@ async function api(path, body) {
     body: JSON.stringify(body),
   };
   const r = await fetch(path, opts);
+  if (r.status === 401) { location.href = "/login"; throw new Error("Signed out"); }  // session ended
   if (!r.ok) {
     let msg = r.statusText;
     try { msg = (await r.json()).detail || msg; } catch { /* not json */ }

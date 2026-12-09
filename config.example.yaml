@@ -6,6 +6,7 @@ base_url: http://patchdeck.your-tailnet.ts.net:8080
 auth:
   username: admin
   password: change-me            # or set PATCHDECK_PASSWORD
+  session_days: 30               # how long a browser stays signed in (1-365)
 
 ssh:
   user: root

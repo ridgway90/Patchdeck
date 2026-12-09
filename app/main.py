@@ -5,6 +5,7 @@ import contextlib
 import copy
 import datetime as dt
 import hashlib
+import hmac
 import json
 import logging
 import os
@@ -16,7 +17,7 @@ from pathlib import Path
 
 import yaml
 from fastapi import FastAPI, HTTPException, Request
-from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
+from fastapi.responses import FileResponse, JSONResponse, RedirectResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 
 from . import apps, registry, sshsetup
@@ -1378,27 +1379,131 @@ async def lifespan(app):
 app = FastAPI(lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
 AUTH = CFG["auth"]
 
+# ---- sign-in: a login page and a signed cookie that lasts SESSION_DAYS (HTTP Basic still works for scripts)
+SESSION_COOKIE = "patchdeck_session"
+SESSION_DAYS = clamp(AUTH.get("session_days"), 1, 365, 30)
+PUBLIC_PATHS = {"/healthz", "/login", "/api/login", "/static/style.css"}
+LOGIN_FAILS = {}  # client -> times of recent failed sign-ins
+
+
+def session_key():
+    """Signing key: a random secret kept in data/ (so sessions survive restarts) mixed with the password,
+    so changing the password signs everyone out."""
+    secret = os.environ.get("PATCHDECK_SESSION_SECRET", "").encode()
+    if not secret:
+        path = DATA_DIR / "session.key"
+        try:
+            secret = path.read_bytes()
+        except OSError:
+            secret = secrets.token_bytes(32)
+            try:
+                path.write_bytes(secret)
+                path.chmod(0o600)
+            except OSError:
+                log.warning("Couldn't save %s: sessions will end when Patchdeck restarts", path)
+    return hashlib.sha256(secret + b"|" + str(AUTH.get("password", "")).encode()).digest()
+
+
+SESSION_KEY = session_key()
+
+
+def b64u(raw):
+    return base64.urlsafe_b64encode(raw).decode().rstrip("=")
+
+
+def make_session(user, issued=None):
+    now = int(time.time())
+    body = b64u(json.dumps({"u": user, "i": issued or now, "e": now + SESSION_DAYS * 86400}).encode())
+    return f"{body}.{b64u(hmac.new(SESSION_KEY, body.encode(), hashlib.sha256).digest())}"
+
+
+def read_session(token):
+    """The session's payload if the cookie is genuine and not expired, else None."""
+    try:
+        body, _, sig = (token or "").partition(".")
+        want = b64u(hmac.new(SESSION_KEY, body.encode(), hashlib.sha256).digest())
+        if not body or not hmac.compare_digest(sig.encode(), want.encode()):
+            return None
+        data = json.loads(base64.urlsafe_b64decode(body + "=" * (-len(body) % 4)))
+        if data["e"] < time.time() or not secrets.compare_digest(str(data["u"]).encode(),
+                                                                 AUTH.get("username", "admin").encode()):
+            return None
+        return data
+    except Exception:
+        return None
+
+
+def basic_ok(request):
+    header = request.headers.get("authorization", "")
+    if not header.startswith("Basic "):
+        return False
+    try:
+        user, _, pw = base64.b64decode(header[6:]).decode().partition(":")
+        return bool(secrets.compare_digest(user.encode(), AUTH.get("username", "admin").encode())
+                    & secrets.compare_digest(pw.encode(), str(AUTH["password"]).encode()))
+    except Exception:
+        return False
+
+
+def set_session(request, response, token):
+    secure = request.url.scheme == "https" or request.headers.get("x-forwarded-proto") == "https"
+    response.set_cookie(SESSION_COOKIE, token, max_age=SESSION_DAYS * 86400, httponly=True, samesite="lax",
+                        secure=secure, path="/")
+
 
 @app.middleware("http")
 async def guard(request: Request, call_next):
-    if request.url.path == "/healthz":
-        return await call_next(request)
-    if not AUTH.get("disabled"):
-        ok = False
-        header = request.headers.get("authorization", "")
-        if header.startswith("Basic "):
-            try:
-                user, _, pw = base64.b64decode(header[6:]).decode().partition(":")
-                ok = (secrets.compare_digest(user.encode(), AUTH.get("username", "admin").encode())
-                      & secrets.compare_digest(pw.encode(), str(AUTH["password"]).encode()))
-            except Exception:
-                ok = False
-        if not ok:
-            return Response(status_code=401, headers={"WWW-Authenticate": 'Basic realm="patchdeck"'})
-    # Browsers re-send Basic credentials on cross-site form posts; a custom header blocks that (CSRF).
-    if request.method == "POST" and request.headers.get("x-patchdeck") != "1":
+    path = request.url.path
+    # Browsers re-send cookies and Basic credentials on cross-site form posts; a custom header blocks that (CSRF).
+    if request.method == "POST" and path != "/healthz" and request.headers.get("x-patchdeck") != "1":
         return JSONResponse({"detail": "Missing X-Patchdeck header"}, status_code=403)
-    return await call_next(request)
+    session = None
+    if not AUTH.get("disabled") and path not in PUBLIC_PATHS:
+        session = read_session(request.cookies.get(SESSION_COOKIE))
+        if not session and not basic_ok(request):
+            if path.startswith("/api/"):
+                return JSONResponse({"detail": "Not signed in"}, status_code=401)
+            if path == "/":
+                return RedirectResponse("/login", status_code=303)
+            return Response(status_code=401)
+    response = await call_next(request)
+    if session and time.time() - session["i"] > 86400:  # active users stay signed in: renew once a day
+        set_session(request, response, make_session(session["u"]))
+    return response
+
+
+@app.get("/login")
+async def login_page(request: Request):
+    if AUTH.get("disabled") or read_session(request.cookies.get(SESSION_COOKIE)):
+        return RedirectResponse("/", status_code=303)
+    return FileResponse(STATIC / "login.html", headers={"Cache-Control": "no-cache"})
+
+
+@app.post("/api/login")
+async def api_login(request: Request):
+    body = await _body(request)
+    who = request.client.host if request.client else "?"
+    now = time.time()
+    recent = [t for t in LOGIN_FAILS.get(who, []) if now - t < 300]
+    if len(recent) >= 5:
+        raise HTTPException(429, "Too many wrong attempts. Wait a few minutes and try again.")
+    user, pw = str(body.get("username", "")), str(body.get("password", ""))
+    if not (secrets.compare_digest(user.encode(), AUTH.get("username", "admin").encode())
+            & secrets.compare_digest(pw.encode(), str(AUTH["password"]).encode())):
+        LOGIN_FAILS[who] = recent + [now]
+        await asyncio.sleep(1)  # slows guessing down
+        raise HTTPException(401, "Wrong username or password")
+    LOGIN_FAILS.pop(who, None)
+    response = JSONResponse({"ok": True})
+    set_session(request, response, make_session(user))
+    return response
+
+
+@app.post("/api/logout")
+async def api_logout():
+    response = JSONResponse({"ok": True})
+    response.delete_cookie(SESSION_COOKIE, path="/")
+    return response
 
 
 @app.get("/healthz")
@@ -1408,7 +1513,7 @@ async def healthz():
 
 @app.get("/")
 async def index():
-    return FileResponse(STATIC / "index.html")
+    return FileResponse(STATIC / "index.html", headers={"Cache-Control": "no-store"})  # never show it from cache after signing out
 
 
 app.mount("/static", StaticFiles(directory=STATIC), name="static")
@@ -1766,6 +1871,7 @@ def settings_payload():
             for n, h in HOSTS.items()],
         "host_kinds": HOST_KINDS,
         "base_url": CFG.get("base_url") or "",
+        "auth_enabled": not AUTH.get("disabled"), "session_days": SESSION_DAYS,
         "exclude": sorted(EXCLUDE),
     }
 
