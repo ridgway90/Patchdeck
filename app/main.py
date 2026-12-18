@@ -574,10 +574,10 @@ async def backups_clear(job, h):
 async def take_snapshot(job, h, kind):
     job.log("Taking snapshot…")
     try:
-        snap = await h.snapshot(job.vmid, kind)
+        snap = await h.snapshot(job.vmid, kind, job.log)
         job.log(f"Snapshot created: {snap}")
-        try:  # keep only the newest few, whether or not the update goes well (the new one is kept)
-            await prune_snapshots(job, h, kind)
+        try:  # trim now, so a failed update doesn't leave them piling up (the new one always stays)
+            await prune_snapshots(job, h, kind, max(SNAP["keep"], 1))
         except Exception as e:
             job.log(f"Couldn't remove old snapshots: {e}")
     except Exception as e:
@@ -588,10 +588,20 @@ async def take_snapshot(job, h, kind):
         job.snapshot = False
 
 
-async def prune_snapshots(job, h, kind):
-    removed = await h.prune_snapshots(job.vmid, SNAP["keep"], kind)
+async def prune_snapshots(job, h, kind, keep):
+    removed = await h.prune_snapshots(job.vmid, keep, kind)
     if removed:
-        job.log(f"Removed old snapshots: {', '.join(removed)}")
+        job.log(f"Removed snapshots: {', '.join(removed)}")
+
+
+async def prune_after_update(job, h, kind, rc):
+    """After a successful update, trim to the number to keep (0 removes them all)."""
+    if rc != 0 or not job.snapshot or kind == "host":
+        return
+    try:
+        await prune_snapshots(job, h, kind, SNAP["keep"])
+    except Exception as e:
+        job.log(f"Couldn't remove old snapshots: {e}")
 
 
 async def run_cleanup(job, h, kind, fam):
@@ -642,6 +652,29 @@ async def run_scan(host, vmid, key):
         SCANNING.discard(key)
     STATE["cleanup"][key] = res
     save_state()
+
+
+async def run_repair_job(job):
+    """Clear a stale lock and half-made snapshots left on a guest by an interrupted snapshot or backup."""
+    h = HOSTS[job.host]
+    async with HOST_LOCKS[job.host]:
+        job.start()
+        try:
+            kind = target_kind(job.host, job.vmid)
+            job.log(f"Checking {job.name}…")
+            lock, fixed = await h.repair_guest(job.vmid, kind, job.log)
+            if not lock and not fixed:
+                job.log("Nothing to repair: no lock and no half-finished snapshots.")
+            try:
+                await recheck(job)
+            except Exception as e:
+                job.log(f"Re-check failed: {e}")
+            bits = ([f"cleared the '{lock}' lock"] if lock else []) + \
+                   ([f"removed {len(fixed)} half-finished snapshot{'s' if len(fixed) != 1 else ''}"] if fixed else [])
+            job.finish("success", ", ".join(bits) or "nothing to repair")
+        except Exception as e:
+            job.log(f"ERROR: {e}")
+            job.finish("failed", str(e))
 
 
 async def run_cleanup_job(job, opts):
@@ -708,6 +741,7 @@ async def run_app_update(job):
                 await take_snapshot(job, h, "lxc")
             job.log(f"$ update   (community-scripts: {app.get('name') or 'app'})")
             rc = await h.run_in("lxc", job.vmid, apps.UPDATE_CMD, apps.clean_output(job.log))
+            await prune_after_update(job, h, "lxc", rc)
             if rc == 0:
                 await run_cleanup(job, h, "lxc", family((find_ct(job.host, job.vmid) or {}).get("os") or ""))
             job.log("Re-checking…")
@@ -758,6 +792,7 @@ async def run_stack_update(job):
                         job.log("The stack looks healthy.")
                 except Exception as e:
                     job.log(f"Couldn't check the stack's health: {e}")
+            await prune_after_update(job, h, kind, rc)
             if rc == 0:
                 await run_cleanup(job, h, kind, None)
             job.log("Re-checking images…")
@@ -816,6 +851,7 @@ async def run_update(job):
                     rc = await h.run_vm(job.vmid, APT_UPGRADE if fam == "apt" else APK_UPGRADE, job.log)
                 else:
                     rc = await h.stream(h.upgrade_cmd(job.vmid, fam), job.log)
+            await prune_after_update(job, h, kind, rc)
             if rc == 0:
                 await run_cleanup(job, h, kind, fam)
             job.log("Re-checking…")
@@ -1733,6 +1769,24 @@ async def api_cleanup_scan(request: Request):
     return {"scanning": n}
 
 
+@app.post("/api/repair")
+async def api_repair(request: Request):
+    body = await _body(request)
+    host, vmid = body.get("host"), body.get("vmid")
+    if host not in HOSTS:
+        raise HTTPException(404, "Unknown host")
+    if vmid is None or not find_ct(host, int(vmid)):
+        raise HTTPException(404, "Unknown guest")
+    vmid = int(vmid)
+    if active_job(host, vmid) or any(j.kind == "repair" and j.host == host and j.vmid == vmid
+                                     and j.status in ("queued", "running") for j in JOBS.values()):
+        raise HTTPException(409, "This guest is busy with another job")
+    job = Job("repair", host, vmid, target_name(host, vmid))
+    JOBS[job.id] = job
+    spawn(run_repair_job(job))
+    return job.public()
+
+
 @app.post("/api/cleanup/run")
 async def api_cleanup_run(request: Request):
     body = await _body(request)
@@ -1928,8 +1982,8 @@ def apply_settings(b):
     if "snapshots" in b:
         sn = b["snapshots"]
         keep = int(sn.get("keep", SNAP["keep"]))
-        if not 1 <= keep <= 50:
-            bad("Keep must be between 1 and 50")
+        if not 0 <= keep <= 50:
+            bad("Keep must be between 0 and 50")
         if sn.get("on_failure", "abort") not in ("abort", "continue"):
             bad("Invalid snapshot failure option")
         RAW["snapshots"] = {"enabled": bool(sn.get("enabled", True)), "keep": keep,
