@@ -356,7 +356,7 @@ function snapshotSection() {
     <form data-form="snapshots">
       <label class="check"><input type="checkbox" name="enabled" ${s.enabled ? "checked" : ""}> Tick "Snapshot first" by default</label>
       <div class="fields">
-        <label class="field narrow"><span>Snapshots to keep</span><input name="keep" type="number" min="1" max="50" value="${s.keep}"></label>
+        <label class="field narrow"><span>Snapshots to keep</span><input name="keep" type="number" min="0" max="50" value="${s.keep}"></label>
         <label class="field grow"><span>If a snapshot fails</span>
           <select name="on_failure">
             <option value="abort" ${s.on_failure === "abort" ? "selected" : ""}>Stop, don't update that container</option>
@@ -364,7 +364,8 @@ function snapshotSection() {
           </select>
         </label>
       </div>
-      <p class="hint">Only snapshots Patchdeck made (named <code>pre-update-…</code>) are ever removed.</p>
+      <p class="hint">Only snapshots Patchdeck made (named <code>pre-update-…</code>) are ever removed. Old ones are trimmed when a
+        new one is taken and again after a successful update. Set it to 0 to remove them all once an update has succeeded.</p>
       <div class="form-actions"><button class="btn primary small">Save</button></div>
     </form>`;
 }

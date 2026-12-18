@@ -203,6 +203,12 @@ function rebootPlan(t) {
   return `<span class="pill info" title="${p.retries} of ${p.max} retries used. Next attempt in ${esc(w.name)}.">🔁 retried ${p.retries}/${p.max} · next ${esc(when)}</span>`;
 }
 
+function lockPill(host, c) {
+  if (!c.lock || c.job) return "";
+  return `<button class="pill warn" data-repair="${esc(host.name)}/${c.vmid}"
+    title="Proxmox has this guest locked (${esc(c.lock)}), usually after a snapshot or backup was cut short. Click to clear a stale lock and remove half-finished snapshots.">🔒 Locked (${esc(c.lock)}) · fix</button>`;
+}
+
 function diskPill(c) {
   if (!c.disk_total || !c.disk_used) return "";
   const pct = Math.round((c.disk_used / c.disk_total) * 100);
@@ -223,6 +229,7 @@ function renderRow(host, c) {
   else stateHtml = n ? `<button class="pill ${n >= 20 ? "bad" : "warn"}" data-pkgs="${esc(key)}" title="Show packages">${n} update${n === 1 ? "" : "s"} ▾</button>` : countPill(0);
   if (c.reboot) stateHtml += `<span class="pill bad">Reboot needed</span>`;
   stateHtml += rebootPlan(c);
+  stateHtml += lockPill(host, c);
   stateHtml += diskPill(c);
   if (c.warning) stateHtml += `<span class="pill warn" title="${esc(c.warning)}">!</span>`;
   stateHtml += scheduleTag(c);
@@ -283,7 +290,7 @@ function renderJobs(jobs) {
   return jobs.slice(0, 12).map((j) => `
     <li data-log="${esc(j.id)}">
       <span class="when">${clock(j.created)}</span>
-      <span class="kind muted">${({ check: "Check", reboot: "Reboot", cleanup: "Cleanup" })[j.kind] || "Update"}</span>
+      <span class="kind muted">${({ check: "Check", reboot: "Reboot", cleanup: "Cleanup", repair: "Repair" })[j.kind] || "Update"}</span>
       <span class="what">${esc(j.kind === "check" ? j.host : j.name)} ${j.summary ? `<em>· ${esc(j.summary)}</em>` : ""}</span>
       <span class="pill ${cls[j.status] || ""}">${esc(j.status)}</span>
     </li>`).join("");
@@ -348,7 +355,7 @@ function openLog(jobId, title) {
   if (logSource) logSource.close();
   logJobId = jobId;
   const job = state && state.jobs.find((j) => j.id === jobId);
-  $("#log-title").textContent = title || (job ? `${({ check: "Check", reboot: "Reboot", cleanup: "Cleanup" })[job.kind] || "Update"} · ${job.kind === "check" ? job.host : job.name}` : "Job");
+  $("#log-title").textContent = title || (job ? `${({ check: "Check", reboot: "Reboot", cleanup: "Cleanup", repair: "Repair" })[job.kind] || "Update"} · ${job.kind === "check" ? job.host : job.name}` : "Job");
   const status = $("#log-status");
   const setStatus = (s) => { status.textContent = s; status.className = "pill " + ({ success: "ok", failed: "bad", warning: "warn" }[s] || "info running"); };
   setStatus(job ? job.status : "running");
@@ -527,6 +534,13 @@ document.addEventListener("click", async (e) => {
     catch (err) { toast(err.message); }
   } else if (t.dataset.log) {
     openLog(t.dataset.log);
+  } else if (t.dataset.repair) {
+    const i = t.dataset.repair.lastIndexOf("/");
+    const host = t.dataset.repair.slice(0, i), vmid = Number(t.dataset.repair.slice(i + 1));
+    if (!confirm("Clear this guest's stale lock and remove snapshots that were left half-finished?\n\nPatchdeck first checks that Proxmox isn't still working on it, and only touches its own pre-update snapshots and a leftover vzdump one.")) return;
+    t.disabled = true;
+    try { const j = await api("/api/repair", { host, vmid }); openLog(j.id, `Repair · ${j.name}`); } catch (err) { toast(err.message); }
+    refresh();
   }
 });
 

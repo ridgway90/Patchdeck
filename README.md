@@ -182,8 +182,14 @@ When you tick "reboot if required" on an update, Patchdeck writes a pending-rebo
 - Before any reboot (after an update, or a pending-reboot retry) Patchdeck checks the host for a running `vzdump`
   backup and waits for it to finish, up to 2 hours (`PATCHDECK_BACKUP_WAIT`, in seconds). If one is still running the
   reboot is postponed, not counted as a try, and stays flagged for the next maintenance window.
+- A reboot also waits for running snapshots, not just backups. If a guest still ends up locked (for example the
+  host rebooted mid-snapshot), the row shows a 🔒 pill: click it to clear the stale lock and remove the half-finished
+  snapshot. Patchdeck checks that Proxmox isn't still working on the guest first, only clears snapshot/backup locks,
+  and only removes its own `pre-update-…` snapshots and a leftover `vzdump` one. The same repair runs automatically
+  before Patchdeck takes a new snapshot of a locked guest.
 - Pre-update snapshots are trimmed as soon as a new one is taken, so only the newest few remain (default **2**,
-  change it under Settings → Snapshots), even when the update fails. Your PBS or vzdump backups are untouched.
+  change it under Settings → Snapshots), even when the update fails, and again after a successful update. Set it
+  to **0** to remove them all once an update has succeeded. Your PBS or vzdump backups are untouched.
 
 ## Cleanup after updates
 
