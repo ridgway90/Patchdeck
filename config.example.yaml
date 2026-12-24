@@ -20,7 +20,7 @@ hosts:
     address: 192.168.1.11
   - name: pbs
     address: 192.168.1.20
-    type: pbs                     # pve (default) | pbs | debian
+    type: pbs                     # pve (default) | pbs | debian | truenas
 
 # Optional: where the Console / Shell buttons go. Default is the Proxmox web console.
 # Placeholders: {vmid} {node} {name} {address} {host}

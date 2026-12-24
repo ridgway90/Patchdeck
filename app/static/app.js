@@ -162,6 +162,7 @@ function stackRows(host, vmid, stacks, dockerError) {
     let stateHtml;
     if (st.job) stateHtml = jobPill(st.job);
     else if (!imgs.length) stateHtml = `<span class="pill">No images</span>`;
+    else if (st.truenas) stateHtml = `<button class="pill ${n ? "warn" : "ok"}" data-pkgs="${esc(key)}" title="Show details">${n ? "Update available" : "Up to date"} ▾</button>`;
     else stateHtml = `<button class="pill ${n ? "warn" : "ok"}" data-pkgs="${esc(key)}" title="Show images">${n ? `${n} image update${n === 1 ? "" : "s"}` : "Images current"} ▾</button>`;
     const unknown = imgs.filter((i) => i.status === "unknown").length;
     if (unknown && !st.job) stateHtml += `<span class="pill" title="${esc(imgs.filter((i) => i.status === "unknown").map((i) => `${i.ref}: ${i.note}`).join("\n"))}">${unknown} unchecked</span>`;
@@ -172,7 +173,7 @@ function stackRows(host, vmid, stacks, dockerError) {
     }
     out += `
       <div class="row stack-row">
-        <div class="ct-name"><span class="whale" aria-hidden="true">🐳</span><strong>${esc(st.name)}</strong>${st.files && st.files.length ? `<span class="stack-path" title="${esc(st.files.join("\n"))}">${esc(dirName(st.files[0]))}</span>` : ""}</div>
+        <div class="ct-name"><span class="whale" aria-hidden="true">${st.truenas ? "📦" : "🐳"}</span><strong>${esc(st.name)}</strong>${st.truenas ? `<span class="stack-path">TrueNAS app</span>` : ""}${st.files && st.files.length ? `<span class="stack-path" title="${esc(st.files.join("\n"))}">${esc(dirName(st.files[0]))}</span>` : ""}</div>
         <div class="os">${esc(st.status || "")}</div>
         <div class="state">${stateHtml}</div>
         <div class="row-actions">${targetActions(host.name, vmid, st, n, "Update…", st.name)}</div>
@@ -264,7 +265,7 @@ function renderHost(h) {
   const hostStacks = h.host ? stackRows(h, null, h.host.stacks, h.host.docker_error) : "";
   const rows = (cts.length ? cts.map((c) => renderRow(h, c)).join("")
     : isPve ? `<div class="empty">${h.checked_at ? "No containers found." : "Not checked yet."}</div>` : "") + hostStacks;
-  const kindLabel = { pbs: "Backup Server", debian: "Server" }[h.kind];
+  const kindLabel = { pbs: "Backup Server", debian: "Server", truenas: "TrueNAS" }[h.kind];
 
   return `
     <section class="panel${collapsed.has(h.name) ? " collapsed" : ""}" data-host="${esc(h.name)}">
@@ -329,7 +330,9 @@ function render() {
   const next = state.next_check ? ` · next check ${clock(state.next_check)}` : "";
   const stacksPending = allStacks().filter((x) => x.st.updates && !x.st.job && !x.st.scheduled);
   const appsPending = allApps().filter((x) => !x.app.job && !x.app.scheduled);
-  const sched = (stacksPending.length ? ` · ${stacksPending.length} Docker stack${stacksPending.length === 1 ? "" : "s"} with updates` : "")
+  const nasApps = stacksPending.filter((x) => x.st.truenas).length, dockerPending = stacksPending.length - nasApps;
+  const sched = (dockerPending ? ` · ${dockerPending} Docker stack${dockerPending === 1 ? "" : "s"} with updates` : "")
+    + (nasApps ? ` · ${nasApps} TrueNAS app${nasApps === 1 ? "" : "s"} with updates` : "")
     + (appsPending.length ? ` · ${appsPending.length} app update${appsPending.length === 1 ? "" : "s"}` : "")
     + (state.scheduled_count ? ` · ${state.scheduled_count} scheduled` : "");
   $("#summary").textContent = (total ? `${total} updates on ${targets} target${targets === 1 ? "" : "s"}` : "Everything up to date") + ` · checked ${ago(last || null)}${next}${sched}`;
@@ -398,10 +401,13 @@ function openUpdateDialog(host, vmid, all = false, stack = null) {
     $("#upd-override-row").hidden = !withPolicy;
     $("#upd-override-text").textContent = `Also update the ${withPolicy} with their own maintenance schedule now (otherwise they're queued for their window)`;
     $("#upd-override").checked = false;
-    const stk = allStacks().filter((x) => x.st.updates && !x.st.job && !x.st.scheduled && x.vmid != null);
+    const stackPend = allStacks().filter((x) => x.st.updates && !x.st.job && !x.st.scheduled);
+    const stk = stackPend.filter((x) => x.vmid != null && !x.st.truenas);
+    const nas = stackPend.filter((x) => x.st.truenas);  // apps on a TrueNAS box don't need "update hosts" ticked
     const apx = allApps().filter((x) => !x.app.job && !x.app.scheduled);
     const parts = [];
     if (stk.length) parts.push(`${stk.length} Docker stack${stk.length === 1 ? "" : "s"} with new images`);
+    if (nas.length) parts.push(`${nas.length} TrueNAS app${nas.length === 1 ? "" : "s"}`);
     if (apx.length) parts.push(`${apx.length} app update${apx.length === 1 ? "" : "s"}`);
     $("#upd-docker-row").hidden = !parts.length;
     $("#upd-docker-text").textContent = `Also update ${parts.join(" and ")}`;
