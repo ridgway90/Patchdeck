@@ -1537,6 +1537,8 @@ async def guard(request: Request, call_next):
                 return RedirectResponse("/login", status_code=303)
             return Response(status_code=401)
     response = await call_next(request)
+    if path.startswith("/static/"):  # always revalidate (cheap, ETag) so an update shows up without a hard refresh
+        response.headers["Cache-Control"] = "no-cache"
     if session and time.time() - session["i"] > 86400:  # active users stay signed in: renew once a day
         set_session(request, response, make_session(session["u"]))
     return response
