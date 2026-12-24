@@ -2288,9 +2288,15 @@ async def api_host_install_key(request: Request):
 async def api_host_test(request: Request):
     h = get_host(await _body(request))
     try:
-        return await sshsetup.test(h.address, h.port, h.user, h.key_file, KNOWN_HOSTS)
+        result = await sshsetup.test(h.address, h.port, h.user, h.key_file, KNOWN_HOSTS)
     except Exception as e:
         bad(sshsetup.explain(e))
+    st = STATE["hosts"].get(h.name) or {}
+    if (not st.get("checked_at") or st.get("error")) and not host_busy(h.name):
+        j = Job("check", h.name)  # a host that works but was never checked shows as "Ready" only after a check
+        JOBS[j.id] = j
+        spawn(run_check(j))
+    return result
 
 
 @app.post("/api/key/generate")
