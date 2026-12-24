@@ -475,17 +475,23 @@ class Host:
     # ---------- checks ----------
 
     def mc(self, method, *args, job=False):
-        """A midclt (TrueNAS middleware) call as a shell command; args are sent as JSON. Uses sudo unless root."""
-        parts = ["midclt", "call"] + (["-job"] if job else []) + [method] + [shlex.quote(json.dumps(a)) for a in args]
-        return ("" if self.user == "root" else "sudo -n ") + " ".join(parts)
+        """A midclt (TrueNAS middleware) call as a shell command; args are sent as JSON.
+
+        Admin users can usually talk to the middleware directly; if that is refused, it is tried
+        again through sudo (which then has to work without a password)."""
+        call = " ".join(["$M", "call"] + (["-job"] if job else []) + [method] + [shlex.quote(json.dumps(a)) for a in args])
+        if self.user == "root":
+            return call.replace("$M", "midclt", 1)
+        return f"M=midclt; midclt call system.version >/dev/null 2>&1 || M='sudo -n midclt'; {call}"
 
     async def _mc(self, conn, method, *args):
         r = await conn.run(self.mc(method, *args), check=False, timeout=120)
         if r.exit_status != 0:
             err = ((r.stderr or "") + (r.stdout or "")).strip()
             if "password is required" in err or "a terminal is required" in err:
-                raise RuntimeError("sudo needs a password: turn on 'Allow all sudo commands with no password' "
-                                   "for this user in TrueNAS, or log in as root")
+                raise RuntimeError(f"{self.user} isn't allowed to use the TrueNAS middleware directly and sudo asks for a "
+                                   "password: turn on 'Allow all sudo commands with no password' for this user in TrueNAS "
+                                   "(Credentials → Local Users), or make it a full administrator")
             raise RuntimeError(err.splitlines()[-1] if err else f"{method} failed")
         return r.stdout or ""
 
