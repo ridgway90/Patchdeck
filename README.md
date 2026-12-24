@@ -21,7 +21,7 @@ A small, self-hosted update dashboard for Proxmox VE hosts and their LXC contain
   pulling anything, and updates a stack with `docker compose pull && up -d`, now or in a window
 - **community-scripts apps**: containers made with the community-scripts have an `update` command that
   updates the app itself (Seerr, Jellyfin, …); Patchdeck shows when one has a new version and runs it
-- **Proxmox Backup Server** and plain Debian/Ubuntu servers can be added as hosts too
+- **Proxmox Backup Server**, plain Debian/Ubuntu servers and **TrueNAS SCALE** can be added as hosts too
 - Debian, Ubuntu, Devuan and Alpine guests, and **Windows VMs** (Windows Update through the guest agent)
 
 It connects only to your Proxmox hosts over SSH and runs commands inside containers with
@@ -161,6 +161,22 @@ are left. Tokens are stored in `config.yaml` and never sent back to the browser.
 be set with the `DOCKERHUB_USERNAME` and `DOCKERHUB_TOKEN` environment variables.
 
 Patchdeck needs outbound HTTPS to the registries for this. Turn it off under Settings → General.
+
+## TrueNAS SCALE
+
+Add it in Settings as a host of type **TrueNAS SCALE**. Patchdeck talks to it over SSH with
+`midclt` (TrueNAS's own middleware client), so there is no API key to create.
+
+- **Apps**: each app shows up as its own row, with a pill when a new app version or newer container
+  images are available. Update one now or in a maintenance window; Patchdeck runs `app.upgrade`
+  (or `app.pull_images` when only the images changed) and warns if the app isn't running afterwards.
+  Apps are updated by **Update all** without touching the system itself.
+- **System update**: shown as a pending update on the host; updating installs it, and "reboot if
+  required" reboots through TrueNAS (with the usual pending-reboot retries).
+- **SSH user**: TrueNAS disables root SSH by default. Create an SSH key for the `admin` user (or any
+  user) in *Credentials → Local Users*, set it as the host's user in Patchdeck, and give that user
+  *Allow all sudo commands with no password*. Patchdeck then runs `sudo -n midclt …`.
+- TrueNAS CORE (FreeBSD) isn't supported. Cleanup doesn't apply to a TrueNAS box.
 
 ## Pending reboots
 

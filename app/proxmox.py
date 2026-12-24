@@ -305,7 +305,59 @@ def ct_cmd(vmid, inner):
     return f"pct exec {int(vmid)} -- sh -c {shlex.quote(inner)}"
 
 
-HOST_KINDS = {"pve": "Proxmox VE", "pbs": "Proxmox Backup Server", "debian": "Debian/Ubuntu server"}
+HOST_KINDS = {"pve": "Proxmox VE", "pbs": "Proxmox Backup Server", "debian": "Debian/Ubuntu server",
+              "truenas": "TrueNAS SCALE"}
+APP_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]*$")  # TrueNAS app names, safe to put in a command
+
+
+def parse_json(text, default=None):
+    try:
+        return json.loads((text or "").strip())
+    except ValueError:
+        return default
+
+
+def parse_truenas_update(version_out, check_out):
+    """(packages, reboot, warning) from `system.version` and `update.check_available`."""
+    current = parse_json(version_out, (version_out or "").strip()) or "TrueNAS"
+    short = lambda v: re.sub(r"^TrueNAS-(SCALE-)?", "", str(v))
+    current = short(current)
+    data = parse_json(check_out)
+    if not isinstance(data, dict) or "status" not in data:
+        return [], False, "Could not check for a TrueNAS update"
+    status = data["status"]
+    if status == "AVAILABLE":
+        return [{"name": "TrueNAS SCALE", "from": current, "to": short(data.get("version") or "newer version")}], False, None
+    return [], status == "REBOOT_REQUIRED", None
+
+
+def parse_truenas_apps(out):
+    """Turn `app.query` output into stack-shaped entries (one per app) that the UI already knows how to show."""
+    apps = parse_json(out)
+    if not isinstance(apps, list):
+        raise RuntimeError("Unexpected answer from app.query")
+    stacks = []
+    for a in sorted(apps, key=lambda a: str(a.get("name", "")).lower()):
+        name = str(a.get("name") or "")
+        if not APP_NAME.match(name):
+            continue
+        meta = a.get("metadata") if isinstance(a.get("metadata"), dict) else {}
+        title = meta.get("title") or name
+        have = a.get("human_version") or a.get("version") or ""
+        latest = a.get("latest_human_version") or a.get("latest_version") or ""
+        upgrade, pull = bool(a.get("upgrade_available")), bool(a.get("image_updates_available"))
+        images = []
+        if upgrade:
+            images.append({"ref": f"{title} {have} → {latest}".replace("  ", " "), "status": "update", "note": None})
+        if pull:
+            images.append({"ref": f"{title} container images", "status": "update", "note": "newer images are available"})
+        if not images:
+            images.append({"ref": f"{title} {have}".strip(), "status": "current", "note": None})
+        stacks.append({"name": name, "status": str(a.get("state") or "").lower(), "files": [], "images": images,
+                       "updates": 1 if (upgrade or pull) else 0, "truenas": True, "upgrade": upgrade, "pull": pull,
+                       "problems": [] if str(a.get("state")).upper() in ("RUNNING", "DEPLOYING", "STOPPED") else
+                       [f"app is {str(a.get('state') or 'in an unknown state').lower()}"]})
+    return stacks
 
 
 class Host:
@@ -405,7 +457,16 @@ class Host:
             out = await self._exec(conn, kind, vmid, health_script(stacks, wait), wait + 90)
         return parse_health(out, stacks, wait)
 
+    async def _add_truenas_apps(self, conn, entry):
+        try:
+            entry["stacks"] = parse_truenas_apps(await self._mc(conn, "app.query"))
+            entry["docker_error"] = None
+        except Exception as e:
+            entry["stacks"], entry["docker_error"] = None, f"Couldn't list the apps: {e}"
+
     async def check_docker(self, kind, vmid):
+        if self.kind == "truenas":
+            return await self.check_truenas_apps()
         entry = {}
         async with self._connect() as conn:
             await self._add_docker(conn, entry, kind, vmid)
@@ -413,7 +474,44 @@ class Host:
 
     # ---------- checks ----------
 
+    def mc(self, method, *args, job=False):
+        """A midclt (TrueNAS middleware) call as a shell command; args are sent as JSON. Uses sudo unless root."""
+        parts = ["midclt", "call"] + (["-job"] if job else []) + [method] + [shlex.quote(json.dumps(a)) for a in args]
+        return ("" if self.user == "root" else "sudo -n ") + " ".join(parts)
+
+    async def _mc(self, conn, method, *args):
+        r = await conn.run(self.mc(method, *args), check=False, timeout=120)
+        if r.exit_status != 0:
+            err = ((r.stderr or "") + (r.stdout or "")).strip()
+            if "password is required" in err or "a terminal is required" in err:
+                raise RuntimeError("sudo needs a password: turn on 'Allow all sudo commands with no password' "
+                                   "for this user in TrueNAS, or log in as root")
+            raise RuntimeError(err.splitlines()[-1] if err else f"{method} failed")
+        return r.stdout or ""
+
+    async def check_truenas_apps(self):
+        """The TrueNAS apps as stack-shaped entries, with the app update state."""
+        entry = {"stacks": None, "docker_error": None}
+        async with self._connect() as conn:
+            try:
+                entry["stacks"] = parse_truenas_apps(await self._mc(conn, "app.query"))
+            except Exception as e:
+                entry["docker_error"] = f"Couldn't list the apps: {e}"
+        return entry
+
+    async def _check_truenas(self, conn):
+        info = {"packages": [], "reboot": False, "warning": None, "checked_at": time.time()}
+        try:
+            version = await self._mc(conn, "system.version")
+            info["packages"], info["reboot"], info["warning"] = parse_truenas_update(
+                version, await self._mc(conn, "update.check_available"))
+        except Exception as e:
+            info["warning"] = f"Could not check for a TrueNAS update: {e}"
+        return info
+
     async def _check_self(self, conn):
+        if self.kind == "truenas":
+            return await self._check_truenas(conn)
         out = await self._run(conn, f"{APT_LIST}; echo __REBOOT__; {HOST_REBOOT}")
         listing, _, reboot = out.partition("__REBOOT__")
         return {
@@ -590,6 +688,8 @@ class Host:
                 host_info = await self._check_self(conn)
                 if self.kind == "debian":
                     await self._add_docker(conn, host_info, "host", None)
+                elif self.kind == "truenas":
+                    await self._add_truenas_apps(conn, host_info)
                 return {"node": node, "host": host_info, "containers": [],
                         "checked_at": time.time(), "error": None}
             host_info = await self._check_self(conn)
@@ -757,9 +857,33 @@ class Host:
 
     async def reboot_self(self):
         async with self._connect() as conn:
+            if self.kind == "truenas":  # the middleware way first, then plain shutdown
+                sudo = "" if self.user == "root" else "sudo -n "
+                cmd = f"{self.mc('system.reboot', 'Patchdeck: rebooting after updates')} || {sudo}shutdown -r +1 'Patchdeck: rebooting after updates'"
+                await self._run(conn, cmd, timeout=60)
+                return
             await self._run(conn, "shutdown -r +1 'Patchdeck: rebooting after updates'", timeout=30)
 
+    def truenas_app_cmd(self, name, upgrade, pull):
+        """Shell command that updates one TrueNAS app: the app version, or just its container images."""
+        if not APP_NAME.match(name):
+            raise RuntimeError(f"Odd app name: {name}")
+        steps = []
+        if upgrade:
+            steps.append(self.mc("app.upgrade", name, {"app_version": "latest"}, job=True))
+        elif pull:
+            steps.append(self.mc("app.pull_images", name, {"redeploy": True}, job=True))
+        return " && ".join(steps) or "true"
+
+    async def truenas_app_state(self, name):
+        """The app's state right now (RUNNING, STOPPED, CRASHED …), or None if unknown."""
+        async with self._connect() as conn:
+            apps = parse_json(await self._mc(conn, "app.query", [["name", "=", name]]), [])
+        return str(apps[0].get("state")).upper() if apps else None
+
     def upgrade_cmd(self, vmid=None, fam="apt"):
+        if vmid is None and self.kind == "truenas":
+            return self.mc("update.run", {"reboot": False}, job=True)
         if vmid is None:
             return APT_UPGRADE
         return ct_cmd(vmid, APT_UPGRADE if fam == "apt" else APK_UPGRADE)

@@ -402,7 +402,9 @@ async def annotate_docker(entries):
     reg = registry.Registry(logins={lg["registry"]: (lg["username"], lg["token"])
                                     for lg in DOCKER["logins"] if lg["token"]})
     try:
-        await asyncio.gather(*(registry.annotate(e["stacks"], reg) for e in targets))
+        # TrueNAS apps carry their own update state from TrueNAS; there is no registry to ask
+        await asyncio.gather(*(registry.annotate([s for s in e["stacks"] if not s.get("truenas")], reg)
+                               for e in targets))
     finally:
         await reg.close()
 
@@ -606,7 +608,7 @@ async def prune_after_update(job, h, kind, rc):
 
 async def run_cleanup(job, h, kind, fam):
     """Clear caches and logs in the target after a successful update. Never fails the update."""
-    if not CLEANUP["enabled"] or fam == "win":
+    if not CLEANUP["enabled"] or fam == "win" or h.kind == "truenas":  # an appliance: nothing to clear by hand
         return
     script = cleanup_script(fam, CLEANUP)
     if not script:
@@ -624,7 +626,7 @@ SCAN_SEM = asyncio.Semaphore(4)
 
 def cleanup_targets(host):
     """(vmid, kind) of the host itself and every running Linux guest that the Cleanup page covers."""
-    out = [(None, "host")]
+    out = [] if HOSTS[host].kind == "truenas" else [(None, "host")]
     for c in (STATE["hosts"].get(host) or {}).get("containers", []):
         if c["vmid"] in EXCLUDE or c.get("status") != "running" or c.get("os") == "mswindows" or c.get("unsupported"):
             continue
@@ -779,10 +781,25 @@ async def run_stack_update(job):
             before = st.get("updates", 0)
             if job.snapshot and kind != "host":
                 await take_snapshot(job, h, kind)
-            job.log(f"$ docker compose pull && docker compose up -d   ({st['name']})")
-            rc = await h.run_in(kind, job.vmid, stack_update_script(st["name"], st["files"], DOCKER["prune"]), job.log)
             problems = []
-            if rc == 0 and DOCKER["health_check"]:
+            if st.get("truenas"):
+                job.log(f"$ midclt call -job app.{'upgrade' if st.get('upgrade') else 'pull_images'} {st['name']}   (TrueNAS app)")
+                rc = await h.stream(h.truenas_app_cmd(st["name"], st.get("upgrade"), st.get("pull")), job.log)
+                if rc == 0:
+                    await asyncio.sleep(5)  # let it start before looking at its state
+                    try:
+                        state = await h.truenas_app_state(st["name"])
+                        if state and state not in ("RUNNING", "DEPLOYING"):
+                            problems.append(f"the app is {state.lower()} after the update")
+                            job.log(f"⚠ {problems[-1]}")
+                        else:
+                            job.log(f"The app is {(state or 'in an unknown state').lower()}.")
+                    except Exception as e:
+                        job.log(f"Couldn't check the app's state: {e}")
+            else:
+                job.log(f"$ docker compose pull && docker compose up -d   ({st['name']})")
+                rc = await h.run_in(kind, job.vmid, stack_update_script(st["name"], st["files"], DOCKER["prune"]), job.log)
+            if rc == 0 and DOCKER["health_check"] and not st.get("truenas"):
                 job.log(f"Watching the stack for {HEALTH_WAIT} s to check it started properly…")
                 try:
                     problems = (await h.stack_health(kind, job.vmid, [st])).get(st["name"], [])
@@ -799,7 +816,7 @@ async def run_stack_update(job):
             try:
                 await refresh_docker(job.host, job.vmid)
                 after = find_stack(job.host, job.vmid, job.stack) or {}
-                result = f"{before} → {after.get('updates', 0)} image update(s)"
+                result = f"{before} → {after.get('updates', 0)} {'app' if st.get('truenas') else 'image'} update(s)"
             except Exception as e:
                 job.log(f"Re-check failed: {e}")
                 result = "updated · re-check failed, run a check"
@@ -828,7 +845,7 @@ async def run_update(job):
         try:
             if job.vmid is None:
                 before = len(STATE["hosts"].get(job.host, {}).get("host", {}).get("packages", []))
-                job.log(f"$ apt-get dist-upgrade on {job.host}")
+                job.log(f"$ {'TrueNAS update (midclt update.run)' if h.kind == 'truenas' else 'apt-get dist-upgrade'} on {job.host}")
                 rc = await h.stream(h.upgrade_cmd(), job.log)
                 kind, fam = "host", "apt"
             else:
@@ -911,7 +928,7 @@ async def recheck(job):
     h = HOSTS[job.host]
     if job.vmid is None:
         after = await h.check_self()
-        if h.kind == "debian":  # check_self doesn't look at Docker, so keep that part current too
+        if h.kind in ("debian", "truenas"):  # check_self doesn't look at Docker/apps, so keep that part current too
             d = await h.check_docker("host", None)
             after["stacks"], after["docker_error"] = d.get("stacks"), d.get("docker_error")
             await annotate_docker([after])
@@ -1582,7 +1599,7 @@ def build_state():
         default_ct = f"https://{h.address}:8006/?console=lxc&xtermjs=1&vmid={{vmid}}&node={{node}}"
         default_vm = f"https://{h.address}:8006/?console=kvm&novnc=1&vmid={{vmid}}&node={{node}}"
         default_host = {"pve": f"https://{h.address}:8006/?console=shell&xtermjs=1&node={{node}}",
-                        "pbs": f"https://{h.address}:8007/"}.get(h.kind)
+                        "pbs": f"https://{h.address}:8007/", "truenas": f"https://{h.address}/"}.get(h.kind)
         containers = []
         for c in s.get("containers", []):
             if c["vmid"] in EXCLUDE:
@@ -1637,8 +1654,12 @@ def cleanup_public(host, vmid, ct):
 
 
 def deco_stacks(host, vmid, stacks):
-    if stacks is None or not DOCKER["enabled"]:
+    if stacks is None:
         return None
+    if not DOCKER["enabled"]:  # the Docker switch doesn't hide TrueNAS apps
+        stacks = [st for st in stacks if st.get("truenas")]
+        if not stacks:
+            return None
     out = []
     for st in stacks:
         j = active_job(host, vmid, st["name"])
@@ -1727,7 +1748,8 @@ async def api_update_all(request: Request):
         targets += [(h, v, APP) for h, v, _ in pending_apps()]
     for host, vmid, stack in targets:
         if vmid is None and not body.get("include_hosts"):
-            continue
+            if not (stack and stack != APP and (find_stack(host, vmid, stack) or {}).get("truenas")):
+                continue  # (apps on a TrueNAS box are updated without touching the system itself)
         ct = find_ct(host, vmid) if vmid is not None else None
         if ct and ct.get("status") != "running":
             continue
