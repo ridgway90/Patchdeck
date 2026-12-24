@@ -175,8 +175,9 @@ Add it in Settings as a host of type **TrueNAS SCALE**. Patchdeck talks to it ov
   required" reboots through TrueNAS (with the usual pending-reboot retries).
 - **SSH user**: TrueNAS disables root SSH by default. Patchdeck assumes `truenas_admin` for TrueNAS
   hosts (change it in the host's *SSH user* box). That user needs *SSH password login enabled* (only
-  while you click **Install key**) and *Allow all sudo commands with no password*, in
-  *Credentials → Local Users*. Patchdeck then runs `sudo -n midclt …`.
+  while you click **Install key**), in *Credentials → Local Users*. Patchdeck runs `midclt` as that
+  user, which works for a full administrator such as `truenas_admin`. If TrueNAS refuses, it retries
+  through `sudo -n`, which then needs *Allow all sudo commands with no password* on that user.
 - TrueNAS CORE (FreeBSD) isn't supported. Cleanup doesn't apply to a TrueNAS box.
 
 ## Pending reboots
