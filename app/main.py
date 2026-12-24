@@ -97,6 +97,9 @@ def clamp(value, low, high, default):
         return default
 
 
+EVERY_HOURS = (0, 1, 2, 3, 4, 6, 8, 12)  # 0 = off; otherwise a check on the hour every N hours
+
+
 def effective(raw):
     cfg = copy.deepcopy(raw)
     for key in ("auth", "ssh", "schedule", "discord", "snapshots"):
@@ -104,6 +107,12 @@ def effective(raw):
             cfg[key] = {}
     cfg["schedule"].setdefault("check_times", ["08:00"])
     cfg["schedule"].setdefault("days", list(range(7)))
+    try:
+        cfg["schedule"]["every_hours"] = int(cfg["schedule"].get("every_hours") or 0)
+    except (TypeError, ValueError):
+        raise ValueError("schedule.every_hours must be a number of hours")
+    if cfg["schedule"]["every_hours"] not in EVERY_HOURS:
+        raise ValueError(f"schedule.every_hours must be one of {sorted(EVERY_HOURS)}")
     cfg["exclude"] = cfg.get("exclude") or []
     dk = cfg.get("docker") if isinstance(cfg.get("docker"), dict) else {}
     logins = []
@@ -168,7 +177,7 @@ def apply_config():
     HOSTS = {
         h["name"]: Host(
             name=h["name"], address=h["address"], port=int(h.get("port", 22)),
-            user=h.get("user", SSH.get("user", "root")),
+            user=h.get("user") or ("truenas_admin" if h.get("type") == "truenas" else SSH.get("user", "root")),
             key_file=h.get("key_file", KEY_FILE),
             known_hosts=KNOWN_HOSTS,
             console_url=h.get("console_url", CFG.get("console_url")),
@@ -455,13 +464,13 @@ async def run_check(job):
             job.finish("failed", str(e))
 
 
-async def check_all(auto=False):
+async def check_all(auto=False, quiet=False):
     jobs = [Job("check", name, auto=auto) for name in HOSTS]
     for j in jobs:
         JOBS[j.id] = j
     await asyncio.gather(*(run_check(j) for j in jobs))
     if auto:
-        await notify_check()
+        await notify_check(only_new=quiet)
     return jobs
 
 
@@ -510,8 +519,10 @@ def app_summary(a):
                      if x.get("status") == "update")
 
 
-async def notify_check():
+async def notify_check(only_new=False):
     mode = DISCORD.get("on_check", "always")
+    if only_new and mode == "always":
+        mode = "new"
     if mode == "off" or not DISCORD.get("webhook"):
         return
     targets = pending_targets()
@@ -986,7 +997,11 @@ def queue_update(host, vmid, snapshot, batch=None, reboot=False, stack=None):
 
 def next_run(now=None):
     sched = CFG["schedule"]
-    times = sorted({tuple(map(int, t.split(":"))) for t in sched.get("check_times") or []})
+    times = {tuple(map(int, t.split(":"))) for t in sched.get("check_times") or []}
+    n = int(sched.get("every_hours") or 0)
+    if n:
+        times |= {(h, 0) for h in range(0, 24, n)}
+    times = sorted(times)
     days = {int(d) for d in sched.get("days", range(7))}
     if not times or not days or not HOSTS:
         return None
@@ -1015,8 +1030,10 @@ async def scheduler():
             continue  # settings changed: work out the next run again
         except asyncio.TimeoutError:
             pass
+        # An hourly check that isn't also one of the set times only tells Discord about *new* updates
+        fixed = nxt is None or nxt.strftime("%H:%M") in CFG["schedule"]["check_times"]
         try:
-            await check_all(auto=True)
+            await check_all(auto=True, quiet=not fixed)
         except Exception:
             log.exception("Scheduled check failed")
 
@@ -1910,6 +1927,7 @@ def settings_payload():
     return {
         "hosts": [{
             "name": h.name, "address": h.address, "port": h.port, "user": h.user, "type": h.kind,
+            "user_set": any(x.get("name") == h.name and x.get("user") for x in RAW.get("hosts") or []),
             "trusted": sshsetup.is_trusted(KNOWN_HOSTS, h.address, h.port) if KNOWN_HOSTS else None,
             "busy": host_busy(h.name),
             "connected": bool(STATE["hosts"].get(h.name, {}).get("checked_at"))
@@ -1920,6 +1938,7 @@ def settings_payload():
         "host_key_checking": KNOWN_HOSTS is not None,
         "schedule": {"check_times": CFG["schedule"]["check_times"],
                      "days": CFG["schedule"]["days"],
+                     "every_hours": CFG["schedule"]["every_hours"],
                      "next": nxt.timestamp() if nxt else None},
         "discord": {"webhook_set": bool(DISCORD.get("webhook")),
                     "from_env": bool(os.environ.get("DISCORD_WEBHOOK")),
@@ -1985,6 +2004,13 @@ def apply_settings(b):
         RAW.setdefault("schedule", {})
         RAW["schedule"]["check_times"] = times
         RAW["schedule"]["days"] = days
+        try:
+            every = int(sc.get("every_hours") or 0)
+        except (TypeError, ValueError):
+            every = -1
+        if every not in EVERY_HOURS:
+            bad("Invalid check interval")
+        RAW["schedule"]["every_hours"] = every
     if "discord" in b:
         d = b["discord"]
         RAW.setdefault("discord", {})
@@ -2144,6 +2170,9 @@ async def api_host_save(request: Request):
     kind = b.get("type") or "pve"
     if kind not in HOST_KINDS:
         bad("Unknown host type")
+    user = str(b.get("user") or "").strip()
+    if user and not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_.-]{0,31}", user):
+        bad("SSH user: letters, numbers, dot, dash or underscore")
     original = b.get("original")
     renamed = bool(original) and name != original
     if original and host_busy(original):
@@ -2158,6 +2187,10 @@ async def api_host_save(request: Request):
             if renamed and any(h.get("name") == name for h in hosts):
                 raise HTTPException(409, "A host with that name already exists")
             entry.update(name=name, address=address)
+            if user:
+                entry["user"] = user
+            else:
+                entry.pop("user", None)
             if kind == "pve":
                 entry.pop("type", None)
             else:
@@ -2172,7 +2205,8 @@ async def api_host_save(request: Request):
         else:
             if any(h.get("name") == name for h in hosts):
                 raise HTTPException(409, "A host with that name already exists")
-            hosts.append({"name": name, "address": address, **({"port": port} if port != 22 else {}),
+            hosts.append({"name": name, "address": address, **({"user": user} if user else {}),
+                          **({"port": port} if port != 22 else {}),
                           **({"type": kind} if kind != "pve" else {})})
     if renamed:  # ...and its last check results and queued updates
         if original in STATE["hosts"]:

@@ -38,8 +38,9 @@ def generate_key(key_file):
 def authorize_command(pub):
     """Command to paste into a Proxmox host's shell to authorise the key."""
     q = shlex.quote(pub)
-    return (f"mkdir -p /root/.ssh && grep -qxF {q} /root/.ssh/authorized_keys 2>/dev/null "
-            f"|| echo {q} >> /root/.ssh/authorized_keys")
+    # ~ is the login user's home: /root for root, /home/truenas_admin and so on for the others
+    return (f"mkdir -p ~/.ssh && chmod 700 ~/.ssh && touch ~/.ssh/authorized_keys && chmod 600 ~/.ssh/authorized_keys "
+            f"&& {{ grep -qxF {q} ~/.ssh/authorized_keys 2>/dev/null || echo {q} >> ~/.ssh/authorized_keys; }}")
 
 
 # ---------- known_hosts

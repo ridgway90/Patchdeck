@@ -173,9 +173,10 @@ Add it in Settings as a host of type **TrueNAS SCALE**. Patchdeck talks to it ov
   Apps are updated by **Update all** without touching the system itself.
 - **System update**: shown as a pending update on the host; updating installs it, and "reboot if
   required" reboots through TrueNAS (with the usual pending-reboot retries).
-- **SSH user**: TrueNAS disables root SSH by default. Create an SSH key for the `admin` user (or any
-  user) in *Credentials → Local Users*, set it as the host's user in Patchdeck, and give that user
-  *Allow all sudo commands with no password*. Patchdeck then runs `sudo -n midclt …`.
+- **SSH user**: TrueNAS disables root SSH by default. Patchdeck assumes `truenas_admin` for TrueNAS
+  hosts (change it in the host's *SSH user* box). That user needs *SSH password login enabled* (only
+  while you click **Install key**) and *Allow all sudo commands with no password*, in
+  *Credentials → Local Users*. Patchdeck then runs `sudo -n midclt …`.
 - TrueNAS CORE (FreeBSD) isn't supported. Cleanup doesn't apply to a TrueNAS box.
 
 ## Pending reboots
