@@ -48,7 +48,7 @@ function keySection() {
       <div class="form-actions"><button class="btn primary" data-act="gen-key">Generate SSH key</button></div>`;
   }
   return `
-    <p>This is Patchdeck's public key. Use <strong>Install key</strong> on each host below, or add it to <code>/root/.ssh/authorized_keys</code> yourself.</p>
+    <p>This is Patchdeck's public key. Use <strong>Install key</strong> on each host below, or add it to the login user's <code>~/.ssh/authorized_keys</code> yourself.</p>
     <div class="code"><code>${esc(k.public)}</code><button class="btn small" data-copy="${esc(k.public)}">Copy</button></div>
     <p class="hint">Private key: <code>${esc(k.path)}</code></p>`;
 }
@@ -134,6 +134,7 @@ function hostForm(h) {
         <label class="field"><span>Name</span><input name="name" value="${esc(h ? h.name : "")}" placeholder="pve1" required></label>
         <label class="field grow"><span>IP address or hostname</span><input name="address" value="${esc(h ? h.address : "")}" placeholder="192.168.1.10" required></label>
         <label class="field narrow"><span>SSH port</span><input name="port" type="number" min="1" max="65535" value="${h ? h.port : 22}"></label>
+        <label class="field"><span>SSH user</span><input name="user" value="${esc(h && h.user_set ? h.user : "")}" placeholder="default: root, or truenas_admin for TrueNAS" autocomplete="off"></label>
         <label class="field"><span>Type</span>
           <select name="type">${Object.entries(S.host_kinds).map(([k, label]) =>
             `<option value="${k}" ${(h ? h.type : "pve") === k ? "selected" : ""}>${esc(label)}</option>`).join("")}</select>
@@ -159,6 +160,11 @@ function scheduleSection() {
   const next = S.schedule.next ? new Date(S.schedule.next * 1000).toLocaleString([], { weekday: "short", hour: "2-digit", minute: "2-digit" }) : "none scheduled";
   return `
     <p>Patchdeck checks every host and container for updates at these times, then sends the Discord summary.</p>
+    <div class="field"><span>Also check every</span>
+      <select data-every>${[[0, "Off (only the times below)"], [1, "hour"], [2, "2 hours"], [3, "3 hours"], [4, "4 hours"], [6, "6 hours"], [8, "8 hours"], [12, "12 hours"]]
+        .map(([n, l]) => `<option value="${n}" ${d.every_hours === n ? "selected" : ""}>${l}</option>`).join("")}</select>
+    </div>
+    <p class="hint">Checks between your set times only message Discord when something <em>new</em> turns up.</p>
     <div class="field"><span>Days</span>
       <div class="days">${DAYS.map((name, i) => `<button type="button" class="day ${d.days.includes(i) ? "on" : ""}" data-day="${i}" aria-pressed="${d.days.includes(i)}">${name}</button>`).join("")}</div>
     </div>
@@ -419,7 +425,7 @@ async function loadSettings() {
     S = await api("/api/settings");
     winDraft = null;
     loginDraft = null;
-    schedDraft = { check_times: [...S.schedule.check_times], days: [...S.schedule.days] };
+    schedDraft = { check_times: [...S.schedule.check_times], days: [...S.schedule.days], every_hours: S.schedule.every_hours || 0 };
     renderSettings();
   } catch (e) { toast(e.message); }
 }
@@ -427,7 +433,7 @@ async function loadSettings() {
 function applySettings(payload, only) {
   if (!payload) return;
   S = payload;
-  if (!only || only.includes("schedule")) schedDraft = { check_times: [...S.schedule.check_times], days: [...S.schedule.days] };
+  if (!only || only.includes("schedule")) schedDraft = { check_times: [...S.schedule.check_times], days: [...S.schedule.days], every_hours: S.schedule.every_hours || 0 };
   renderSettings(only);
 }
 
@@ -576,6 +582,7 @@ $("#view-settings").addEventListener("click", async (e) => {
 });
 
 $("#view-settings").addEventListener("change", (e) => {
+  if (e.target.dataset.every !== undefined) schedDraft.every_hours = Number(e.target.value);
   if (e.target.dataset.time !== undefined) schedDraft.check_times[Number(e.target.dataset.time)] = e.target.value;
 });
 
@@ -587,7 +594,7 @@ $("#view-settings").addEventListener("submit", async (e) => {
   switch (f.dataset.form) {
     case "host": {
       const original = f.dataset.original;
-      const r = await act(btn, "/api/hosts", { name: v("name").trim(), address: v("address").trim(), port: Number(v("port") || 22), type: v("type"), original }, "Saving…");
+      const r = await act(btn, "/api/hosts", { name: v("name").trim(), address: v("address").trim(), port: Number(v("port") || 22), type: v("type"), user: v("user").trim(), original }, "Saving…");
       if (r) {
         if (original) { editing.delete(original); delete tested[original]; delete fp[original]; }
         toast(original ? "Host saved" : `${v("name")} added. Now trust its fingerprint`);
