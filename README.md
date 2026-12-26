@@ -9,7 +9,7 @@ A small, self-hosted update dashboard for Proxmox VE hosts and their LXC contain
 - Optional Proxmox **snapshot before update**, with old pre-update snapshots pruned automatically
 - **Live log** of each update in the page
 - **Console** buttons that open the Proxmox console (or Nexterm, or any URL you configure)
-- Scheduled checks with a **Discord** summary, plus a message when updates finish
+- Scheduled checks with **Discord** alerts for *new* updates only (remembered by exact version), a **daily overview** at a time you choose, plus a message when updates finish
 - **Containers and VMs**: LXCs through `pct exec`, VMs through the QEMU guest agent
   (install `qemu-guest-agent` in the VM and enable *QEMU Guest Agent* in its Options)
 - **Update dialog**: update now or schedule for a maintenance window, snapshot first,
@@ -179,6 +179,18 @@ Add it in Settings as a host of type **TrueNAS SCALE**. Patchdeck talks to it ov
   user, which works for a full administrator such as `truenas_admin`. If TrueNAS refuses, it retries
   through `sudo -n`, which then needs *Allow all sudo commands with no password* on that user.
 - TrueNAS CORE (FreeBSD) isn't supported. Cleanup doesn't apply to a TrueNAS box.
+
+## Discord alerts
+
+- **New updates only.** Patchdeck remembers every update it has told you about by its exact version
+  (`openssl 3.0.1 → 3.0.2`, a Windows KB, a Docker image digest, an app version). It alerts once; a
+  newer version of the same package is a new alert. An update is only forgotten when a check that
+  worked shows it gone, so a guest that fails to check, or is stopped, for a moment doesn't make the
+  same update look new when it returns.
+- **Daily overview** (default 08:00, change or turn off in Settings): everything waiting, what is new
+  in the last 24 hours, reboots needed, updates queued for a window, and anything that couldn't be checked.
+- Alerts are not repeated by extra scheduled checks (hourly or otherwise), and the first check after
+  upgrading treats what is already pending as known.
 
 ## Pending reboots
 

@@ -164,7 +164,7 @@ function scheduleSection() {
       <select data-every>${[[0, "Off (only the times below)"], [1, "hour"], [2, "2 hours"], [3, "3 hours"], [4, "4 hours"], [6, "6 hours"], [8, "8 hours"], [12, "12 hours"]]
         .map(([n, l]) => `<option value="${n}" ${d.every_hours === n ? "selected" : ""}>${l}</option>`).join("")}</select>
     </div>
-    <p class="hint">Checks between your set times only message Discord when something <em>new</em> turns up.</p>
+    <p class="hint">Discord is only told about updates it hasn't heard of before, so extra checks stay quiet.</p>
     <div class="field"><span>Days</span>
       <div class="days">${DAYS.map((name, i) => `<button type="button" class="day ${d.days.includes(i) ? "on" : ""}" data-day="${i}" aria-pressed="${d.days.includes(i)}">${name}</button>`).join("")}</div>
     </div>
@@ -317,13 +317,18 @@ function discordSection() {
         <input name="webhook" type="password" autocomplete="off" placeholder="${d.webhook_set ? "Configured. Paste a new URL to replace it" : "https://discord.com/api/webhooks/…"}" ${d.from_env ? "disabled" : ""}>
       </label>
       ${d.from_env ? `<p class="hint">Set by the DISCORD_WEBHOOK environment variable.</p>` : `<p class="hint">Discord channel → Edit Channel → Integrations → Webhooks → New Webhook → Copy URL.</p>`}
-      <label class="field"><span>After each scheduled check</span>
+      <label class="field"><span>When a check finds updates</span>
         <select name="on_check">
-          <option value="always" ${d.on_check === "always" ? "selected" : ""}>Send a summary whenever updates are pending</option>
-          <option value="new" ${d.on_check === "new" ? "selected" : ""}>Only when new updates appear</option>
-          <option value="off" ${d.on_check === "off" ? "selected" : ""}>Don't send</option>
+          <option value="new" ${d.on_check !== "off" ? "selected" : ""}>Alert only for updates it hasn't told you about before</option>
+          <option value="off" ${d.on_check === "off" ? "selected" : ""}>Don't alert</option>
         </select>
       </label>
+      <p class="hint">Each update is remembered by its exact version (e.g. 1.1.0 → 1.1.1), so you hear about it once. A newer version of the same package is a new alert.</p>
+      <div class="field"><span>Daily overview</span>
+        <div class="inline"><label class="check"><input type="checkbox" name="daily" ${d.daily ? "checked" : ""}> Send one at</label>
+        <input type="time" name="daily_time" value="${esc(d.daily_time)}" required></div>
+      </div>
+      <p class="hint">A once-a-day roundup of everything waiting, anything new in the last 24 hours, reboots needed, and anything that couldn't be checked.</p>
       <label class="check"><input type="checkbox" name="on_update" ${d.on_update ? "checked" : ""}> Send a message when updates you start finish</label>
       <p class="hint">A summary is always sent after each maintenance window that ran updates.</p>
       <div class="form-actions">
@@ -632,7 +637,7 @@ $("#view-settings").addEventListener("submit", async (e) => {
       break;
     }
     case "discord": {
-      const body = { on_check: v("on_check"), on_update: f.elements.on_update.checked };
+      const body = { on_check: v("on_check"), on_update: f.elements.on_update.checked, daily: f.elements.daily.checked, daily_time: v("daily_time") };
       if (v("webhook")) body.webhook = v("webhook").trim();
       const r = await act(btn, "/api/settings", { discord: body }, "Saving…");
       if (r) { toast("Discord settings saved"); applySettings(r, ["discord"]); }

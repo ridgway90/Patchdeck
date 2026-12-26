@@ -113,6 +113,12 @@ def effective(raw):
         raise ValueError("schedule.every_hours must be a number of hours")
     if cfg["schedule"]["every_hours"] not in EVERY_HOURS:
         raise ValueError(f"schedule.every_hours must be one of {sorted(EVERY_HOURS)}")
+    dc = cfg["discord"]
+    dc["on_check"] = "off" if dc.get("on_check") == "off" else "new"  # (the old "always" mode is gone)
+    dc["daily"] = bool(dc.get("daily", True))
+    dc["daily_time"] = hhmm(dc.get("daily_time") or "08:00")
+    if not TIME_RE.match(str(dc["daily_time"])):
+        raise ValueError(f"Invalid discord.daily_time {dc['daily_time']!r}, use HH:MM")
     cfg["exclude"] = cfg.get("exclude") or []
     dk = cfg.get("docker") if isinstance(cfg.get("docker"), dict) else {}
     logins = []
@@ -164,6 +170,7 @@ CFG = effective(RAW)
 HOSTS = {}
 HOST_LOCKS = {}
 SCHEDULE_CHANGED = asyncio.Event()
+DAILY_CHANGED = asyncio.Event()
 MAINT_CHANGED = asyncio.Event()
 
 
@@ -224,6 +231,7 @@ def save_config():
     CFG = cfg
     apply_config()
     SCHEDULE_CHANGED.set()
+    DAILY_CHANGED.set()
     MAINT_CHANGED.set()
 
 
@@ -262,9 +270,10 @@ def _load(path, default):
         return default
 
 
-STATE = _load(STATE_FILE, {"hosts": {}, "notified": []})
+STATE = _load(STATE_FILE, {"hosts": {}})
 STATE.setdefault("hosts", {})
-STATE.setdefault("notified", [])
+STATE.setdefault("known", None)    # every update seen so far, by exact version; None until first seeded
+STATE.pop("notified", None)
 STATE.setdefault("scheduled", [])  # updates waiting for the maintenance window
 STATE.setdefault("reboots", [])    # reboots Patchdeck was asked to do and hasn't confirmed done yet
 STATE.setdefault("cleanup", {})    # last disk-usage scan per target, for the Cleanup page
@@ -464,13 +473,13 @@ async def run_check(job):
             job.finish("failed", str(e))
 
 
-async def check_all(auto=False, quiet=False):
+async def check_all(auto=False):
     jobs = [Job("check", name, auto=auto) for name in HOSTS]
     for j in jobs:
         JOBS[j.id] = j
     await asyncio.gather(*(run_check(j) for j in jobs))
     if auto:
-        await notify_check(only_new=quiet)
+        await notify_check()
     return jobs
 
 
@@ -519,43 +528,176 @@ def app_summary(a):
                      if x.get("status") == "update")
 
 
-async def notify_check(only_new=False):
-    mode = DISCORD.get("on_check", "always")
-    if only_new and mode == "always":
-        mode = "new"
-    if mode == "off" or not DISCORD.get("webhook"):
+def current_items():
+    """Every update that is pending right now: {key: {target, where, text}}. The key names the exact
+    version (name + new version, image digest, app version), so a newer version is a new item."""
+    items = {}
+    for h, v, name, pk in pending_targets():
+        for p in pk:
+            text = (f"{p['name']} {p['from']} → {p['to']}" if p.get("from")
+                    else p["name"] if p["to"] in ("", p["name"]) else f"{p['name']} {p['to']}")
+            items[f"{h}:{v}:{p['name']}:{p['to']}"] = {"h": h, "v": v, "target": name, "text": text}
+    for h, v, st, name, _ in pending_stacks():
+        stack = find_stack(h, v, st) or {}
+        if not DOCKER["enabled"] and not stack.get("truenas"):  # (TrueNAS apps ignore the Docker switch)
+            continue
+        for i in stack.get("images", []):
+            if i.get("status") == "update":
+                items[f"{h}:{v}:{st}:{i['ref']}:{i.get('remote')}"] = {
+                    "h": h, "v": v, "target": target_name(h, v), "text": f"{st} · {i['ref']}"}
+    if APPS["enabled"]:
+        for h, v, a in pending_apps():
+            for x in a["components"]:
+                if x.get("status") == "update":
+                    items[f"{h}:{v}:app:{x['app']}:{x['latest']}"] = {
+                        "h": h, "v": v, "target": target_name(h, v),
+                        "text": f"{x['app']} {x['installed']} → {x['latest']}"}
+    return items
+
+
+def trusted_prefixes():
+    """Targets whose last check can be believed. An update is only forgotten when one of these no
+    longer lists it: a guest that couldn't be checked, or is stopped, says nothing either way."""
+    ok = set()
+    for hname, h in STATE["hosts"].items():
+        if hname not in HOSTS or h.get("error"):
+            continue
+        if not (h.get("host") or {}).get("warning"):
+            ok.add(f"{hname}:None:")
+        for c in h.get("containers", []):
+            if not c.get("error") and not c.get("warning") and c.get("status") == "running":
+                ok.add(f"{hname}:{c['vmid']}:")
+    return ok
+
+
+def update_ledger():
+    """Compare what is pending with what has been seen before. Returns the items that are new.
+
+    STATE["known"] remembers every update we have seen (by exact version) until a check we can trust
+    says it's gone, so a check that fails for a moment, or an update that disappears and returns,
+    doesn't look new. The first time through (or after an upgrade) everything is taken as already known."""
+    items = current_items()
+    first_run = STATE.get("known") is None
+    known = STATE["known"] = STATE.get("known") or {}
+    ok = trusted_prefixes()
+    guests = {hn: {c["vmid"] for c in h.get("containers", [])} for hn, h in STATE["hosts"].items()}
+    for k in list(known):
+        hname, vmid = k.split(":", 2)[:2]
+        gone = hname not in HOSTS or (vmid != "None" and int(vmid) not in guests.get(hname, set()))
+        if gone or (k not in items and any(k.startswith(pre) for pre in ok)):
+            del known[k]
+    now = time.time()
+    new = {}
+    for k, it in items.items():
+        if k not in known:
+            known[k] = {"first": 0 if first_run else now}  # (what was already pending isn't "new today")
+            new[k] = it
+        known[k]["text"], known[k]["target"] = it["text"], it["target"]
+    save_state()
+    return {} if first_run else new
+
+
+def where(it):
+    return f"`{it['h']}`" if it["v"] is None else f"`{it['h']}/{it['v']}`"
+
+
+def group_items(items, limit=4):
+    """Lines: one per target, then its first few items."""
+    by = {}
+    for it in items:
+        by.setdefault((it["h"], it["v"], it["target"]), []).append(it)
+    lines = []
+    for (_, _, name), its in by.items():
+        lines.append(f"• **{name}** {where(its[0])}")
+        lines += [f"　· {i['text']}" for i in its[:limit]]
+        if len(its) > limit:
+            lines.append(f"　· …and {len(its) - limit} more")
+    return lines
+
+
+async def notify_check():
+    """After a scheduled check: tell Discord only about updates it hasn't heard of before."""
+    new = update_ledger()
+    if not new or DISCORD.get("on_check", "new") == "off" or not DISCORD.get("webhook"):
         return
-    targets = pending_targets()
-    stacks = pending_stacks() if DOCKER["enabled"] else []
-    app_list = pending_apps() if APPS["enabled"] else []
-    sig = sorted(f"{h}:{v}:{p['name']}:{p['to']}" for h, v, _, pk in targets for p in pk)
-    sig += sorted(f"{h}:{v}:{st}:{i['ref']}:{i.get('remote')}" for h, v, st, _, _ in stacks
-                  for i in (find_stack(h, v, st) or {}).get("images", []) if i.get("status") == "update")
-    sig += sorted(f"{h}:{v}:app:{x['app']}:{x['latest']}" for h, v, a in app_list
-                  for x in a["components"] if x.get("status") == "update")
-    if not (targets or stacks or app_list) or (mode == "new" and set(sig) <= set(STATE["notified"])):
-        return
-    total = sum(len(pk) for *_, pk in targets)
-    lines = [f"🔔 **{total} updates available** across {len(targets)} target(s)" if targets
-             else "🔔 **Docker and app updates available**"]
-    for h, vmid, name, pk in targets:
-        where = f"`{h}`" if vmid is None else f"`{h}/{vmid}`"
-        lines.append(f"• **{name}** {where}: {len(pk)}")
-    for h, vmid, st, name, n in stacks:
-        lines.append(f"🐳 **{name}** `{h}`: {n} image{'s' if n != 1 else ''}")
-    for h, vmid, a in app_list:
-        lines.append(f"🧩 **{target_name(h, vmid)}** `{h}`: {app_summary(a)}")
-    errors = [f"{n}/{c['name']}" for n, h in STATE["hosts"].items()
-              for c in h.get("containers", [])
+    waiting = len(STATE["known"]) - len(new)
+    lines = [f"🔔 **{len(new)} new update{'s' if len(new) != 1 else ''} found**"] + group_items(new.values())
+    if waiting:
+        lines.append(f"{waiting} other{'s' if waiting != 1 else ''} still waiting" + (
+            f" · overview at {DISCORD['daily_time']}" if DISCORD.get("daily") else ""))
+    if CFG.get("base_url"):
+        lines.append(f"<{CFG['base_url']}>")
+    await discord(DISCORD["webhook"], "\n".join(lines))
+
+
+def overview_text():
+    now = time.time()
+    known = STATE.get("known") or {}
+    items = [dict(it, **{"h": k.split(":", 2)[0], "v": None if k.split(":", 2)[1] == "None" else int(k.split(":", 2)[1]),
+                         "fresh": now - it.get("first", 0) < 86400})
+             for k, it in known.items()]
+    lines = [f"☀️ **Daily overview** · {dt.datetime.now().strftime('%a %d %b')}"]
+    if not items:
+        lines.append(f"✅ Everything is up to date on {len(HOSTS)} host{'s' if len(HOSTS) != 1 else ''}")
+    else:
+        fresh = sum(1 for i in items if i["fresh"])
+        lines.append(f"🔔 **{len(items)} update{'s' if len(items) != 1 else ''} waiting**"
+                     + (f" · 🆕 {fresh} new in the last 24h" if fresh else ""))
+        by = {}
+        for i in items:
+            by.setdefault((i["h"], i["v"], i["target"]), []).append(i)
+        for (_, _, name), its in by.items():
+            n_new = sum(1 for i in its if i["fresh"])
+            lines.append(f"• **{name}** {where(its[0])}: {len(its)}" + (f" (🆕 {n_new})" if n_new else ""))
+    reboot = [f"{hn}" for hn, h in STATE["hosts"].items() if (h.get("host") or {}).get("reboot")]
+    reboot += [c["name"] for h in STATE["hosts"].values() for c in h.get("containers", []) if c.get("reboot")]
+    if reboot:
+        lines.append(f"🔁 Reboot needed: {', '.join(reboot)}")
+    if STATE.get("scheduled"):
+        lines.append(f"🌙 {len(STATE['scheduled'])} update{'s' if len(STATE['scheduled']) != 1 else ''} queued for a maintenance window")
+    errors = [f"{n}/{c['name']}" for n, h in STATE["hosts"].items() for c in h.get("containers", [])
               if c.get("error") and not c.get("unsupported") and c["vmid"] not in EXCLUDE]
     errors += [n for n, h in STATE["hosts"].items() if h.get("error")]
     if errors:
         lines.append(f"⚠️ Could not check: {', '.join(errors)}")
     if CFG.get("base_url"):
         lines.append(f"<{CFG['base_url']}>")
-    await discord(DISCORD["webhook"], "\n".join(lines))
-    STATE["notified"] = sig
-    save_state()
+    return "\n".join(lines)
+
+
+async def send_overview():
+    if not DISCORD.get("webhook") or not HOSTS:
+        return
+    last = max([h.get("checked_at") or 0 for h in STATE["hosts"].values()] or [0])
+    if time.time() - last > 1800:  # make sure the overview is about now, not last night
+        await check_all(auto=False)
+    update_ledger()  # anything found by that check is in the overview, so it isn't announced again
+    await discord(DISCORD["webhook"], overview_text())
+
+
+def next_daily(now=None):
+    now = now or dt.datetime.now()
+    hh, mm = map(int, DISCORD.get("daily_time", "08:00").split(":"))
+    c = dt.datetime.combine(now.date(), dt.time(hh, mm))
+    return c if c > now else c + dt.timedelta(days=1)
+
+
+async def daily_loop():
+    while True:
+        DAILY_CHANGED.clear()
+        wait = None
+        if DISCORD.get("daily") and DISCORD.get("webhook"):
+            wait = max(1, (next_daily() - dt.datetime.now()).total_seconds())
+        try:
+            await asyncio.wait_for(DAILY_CHANGED.wait(), timeout=wait)
+            continue
+        except asyncio.TimeoutError:
+            pass
+        try:
+            await send_overview()
+        except Exception:
+            log.exception("Daily overview failed")
+        await asyncio.sleep(61)  # never twice in one minute
 
 
 # ---------------------------------------------------------------- updates
@@ -1030,10 +1172,8 @@ async def scheduler():
             continue  # settings changed: work out the next run again
         except asyncio.TimeoutError:
             pass
-        # An hourly check that isn't also one of the set times only tells Discord about *new* updates
-        fixed = nxt is None or nxt.strftime("%H:%M") in CFG["schedule"]["check_times"]
         try:
-            await check_all(auto=True, quiet=not fixed)
+            await check_all(auto=True)
         except Exception:
             log.exception("Scheduled check failed")
 
@@ -1438,7 +1578,7 @@ async def startup_reboot_check():
 
 @contextlib.asynccontextmanager
 async def lifespan(app):
-    tasks = [spawn(scheduler()), spawn(maintenance_loop()), spawn(startup_reboot_check())]
+    tasks = [spawn(scheduler()), spawn(maintenance_loop()), spawn(startup_reboot_check()), spawn(daily_loop())]
     yield
     for t in tasks:
         t.cancel()
@@ -1944,7 +2084,9 @@ def settings_payload():
                      "next": nxt.timestamp() if nxt else None},
         "discord": {"webhook_set": bool(DISCORD.get("webhook")),
                     "from_env": bool(os.environ.get("DISCORD_WEBHOOK")),
-                    "on_check": DISCORD.get("on_check", "always"),
+                    "on_check": DISCORD.get("on_check", "new"),
+                    "daily": bool(DISCORD.get("daily", True)),
+                    "daily_time": DISCORD.get("daily_time", "08:00"),
                     "on_update": bool(DISCORD.get("on_update", True))},
         "snapshots": SNAP,
         "cleanup": CLEANUP,
@@ -2024,9 +2166,16 @@ def apply_settings(b):
                 bad("The webhook should be a URL starting with https://")
             RAW["discord"]["webhook"] = hook
         if "on_check" in d:
-            if d["on_check"] not in ("always", "new", "off"):
+            if d["on_check"] not in ("always", "new", "off"):  # ("always" is what an old, cached page sends)
                 bad("Invalid notification mode")
-            RAW["discord"]["on_check"] = d["on_check"]
+            RAW["discord"]["on_check"] = "off" if d["on_check"] == "off" else "new"
+        if "daily" in d:
+            RAW["discord"]["daily"] = bool(d["daily"])
+        if "daily_time" in d:
+            t = str(d["daily_time"]).strip()
+            if not TIME_RE.match(t):
+                bad("Invalid overview time; use HH:MM")
+            RAW["discord"]["daily_time"] = t
         if "on_update" in d:
             RAW["discord"]["on_update"] = bool(d["on_update"])
     if "snapshots" in b:

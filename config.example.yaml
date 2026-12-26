@@ -56,7 +56,9 @@ schedules:
 
 discord:
   webhook: ""                     # or set DISCORD_WEBHOOK
-  on_check: always                # always | new (only when new updates appear) | off
+  on_check: new                   # new (alert only for updates not seen before, by exact version) | off
+  daily: true                     # a daily overview of everything waiting
+  daily_time: "08:00"
   on_update: true                 # message when updates finish
 
 snapshots:
